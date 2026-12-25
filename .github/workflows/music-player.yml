@@ -22,8 +22,17 @@ jobs:
           java-version: '17'
 
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android build packages
+        run: |
+          sdkmanager "platforms;android-36" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
 
       - name: Add local music library
         run: |
@@ -32,7 +41,6 @@ jobs:
 
           root = Path("app/src/main")
           manifest = root / "AndroidManifest.xml"
-
           s = manifest.read_text()
 
           s = s.replace(
@@ -82,16 +90,25 @@ jobs:
                   }
 
                   layout.addView(music)
-                  layout.addView(web, android.widget.LinearLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-                  ))
-                  root.addView(layout, FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.MATCH_PARENT
-                  ))"""
+
+                  layout.addView(
+                      web,
+                      android.widget.LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          0,
+                          1f
+                      )
+                  )
+
+                  root.addView(
+                      layout,
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )"""
 
           assert s.count(old) == 1
-
           main.write_text(s.replace(old, new))
 
           js = root / "assets/web/mobile/app.js"
@@ -111,8 +128,11 @@ jobs:
           gradle = Path("app/build.gradle.kts")
           s = gradle.read_text()
 
+          old = 'applicationId = "org.stemdeckport.android"'
+          assert s.count(old) == 1
+
           s = s.replace(
-              'applicationId = "org.stemdeckport.android"',
+              old,
               'applicationId = "com.sahith.stemplayer"'
           )
 
@@ -148,6 +168,7 @@ jobs:
               private lateinit var list: ListView
               private lateinit var status: TextView
               private lateinit var play: Button
+
               private var selected: Song? = null
               private var player: MediaPlayer? = null
               private var ready = false
@@ -177,8 +198,10 @@ jobs:
 
                   play = Button(this).apply {
                       text = "Play / Pause"
+
                       setOnClickListener {
                           val p = player
+
                           if (p != null && ready) {
                               if (p.isPlaying) {
                                   p.pause()
@@ -195,6 +218,7 @@ jobs:
 
                   val extract = Button(this).apply {
                       text = "Separate Selected Song"
+
                       setOnClickListener {
                           val song = selected
 
@@ -213,6 +237,7 @@ jobs:
                               ).apply {
                                   action = Intent.ACTION_VIEW
                                   data = song.uri
+
                                   addFlags(
                                       Intent.FLAG_GRANT_READ_URI_PERMISSION
                                   )
@@ -261,7 +286,9 @@ jobs:
 
                   thread {
                       try {
-                          val media = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                          val media =
+                              MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+
                           val found = mutableListOf<Song>()
 
                           contentResolver.query(
@@ -279,7 +306,8 @@ jobs:
                                   found.add(
                                       Song(
                                           ContentUris.withAppendedId(
-                                              media, c.getLong(0)
+                                              media,
+                                              c.getLong(0)
                                           ),
                                           c.getString(1) ?: "Unknown song",
                                           c.getString(2) ?: "Unknown artist"
@@ -307,8 +335,10 @@ jobs:
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
-                              status.text =
-                                  e.message ?: "Scan failed"
+                              if (!isDestroyed) {
+                                  status.text =
+                                      e.message ?: "Scan failed"
+                              }
                           }
                       }
                   }
@@ -316,8 +346,8 @@ jobs:
 
               private fun startSong(song: Song) {
                   stopPlayer()
-                  selected = song
 
+                  selected = song
                   status.text = song.title
 
                   val p = MediaPlayer()
@@ -340,14 +370,18 @@ jobs:
 
                       p.setOnErrorListener { _, _, _ ->
                           stopPlayer()
-                          status.text = "Unsupported audio or playback error"
+                          status.text =
+                              "Unsupported audio or playback error"
                           true
                       }
 
                       p.prepareAsync()
+
                   } catch (e: Exception) {
                       stopPlayer()
-                      status.text = e.message ?: "Playback failed"
+
+                      status.text =
+                          e.message ?: "Playback failed"
                   }
               }
 
@@ -368,26 +402,43 @@ jobs:
         run: |
           chmod +x gradlew
 
-          sdkmanager "platforms;android-36" "ndk;27.2.12479018" "cmake;3.22.1"
-
           ./gradlew --no-daemon \
             :app:testReleaseUnitTest \
             :app:assembleRelease
 
-      - name: Save APK and source changes
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify APK
         run: |
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk StemPlayer.apk
+          APK="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
 
+          test -s "$APK"
+
+          cp "$APK" StemPlayer.apk
+
+          unzip -tq StemPlayer.apk
+
+          ls -lh StemPlayer.apk
+
+      - name: Save modified source
+        run: |
           git add -N app
+
+          git diff --check
 
           git diff --binary > StemPlayer-source.patch
 
-          gh release create "stem-player-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="stem-player-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          gh release create "$TAG" \
             StemPlayer.apk \
             StemPlayer-source.patch \
+            --target "$GITHUB_SHA" \
             --title "StemPlayer Development Build" \
             --notes "Unofficial StemDeck derivative with local music playback. Original credits retained." \
             --prerelease \
             --latest=false
+
+          echo "STEMPLAYER APK PUBLISHED"
