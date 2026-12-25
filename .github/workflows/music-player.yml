@@ -165,6 +165,7 @@ jobs:
               )
 
               private val songs = mutableListOf<Song>()
+
               private lateinit var list: ListView
               private lateinit var status: TextView
               private lateinit var play: Button
@@ -302,6 +303,7 @@ jobs:
                               null,
                               "${MediaStore.Audio.Media.TITLE} ASC"
                           )?.use { c ->
+
                               while (c.moveToNext()) {
                                   found.add(
                                       Song(
@@ -333,6 +335,7 @@ jobs:
                                       "${songs.size} local songs"
                               }
                           }
+
                       } catch (e: Exception) {
                           runOnUiThread {
                               if (!isDestroyed) {
@@ -370,8 +373,10 @@ jobs:
 
                       p.setOnErrorListener { _, _, _ ->
                           stopPlayer()
+
                           status.text =
                               "Unsupported audio or playback error"
+
                           true
                       }
 
@@ -398,7 +403,45 @@ jobs:
           }
           KOTLIN
 
+      - name: Configure APK signing
+        env:
+          KS: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          KEY="$RUNNER_TEMP/stemplayer.jks"
+
+          if [ -n "$KS" ]; then
+            printf '%s' "$KS" | base64 -d > "$KEY"
+          else
+            keytool -genkeypair \
+              -keystore "$KEY" \
+              -storetype PKCS12 \
+              -storepass stemdeck-sideload \
+              -keypass stemdeck-sideload \
+              -alias sideload \
+              -keyalg RSA \
+              -keysize 3072 \
+              -validity 10000 \
+              -dname "CN=StemPlayer"
+
+            echo "::warning::Temporary signing key; future builds cannot update this APK without the same key."
+          fi
+
+          chmod 600 "$KEY"
+
+          test -s "$KEY"
+
+          echo "SIGNING_KEYSTORE_PATH=$KEY" >> "$GITHUB_ENV"
+
       - name: Build Android APK
+        env:
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
 
