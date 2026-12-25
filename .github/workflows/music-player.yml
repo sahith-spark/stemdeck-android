@@ -34,3 +34,96 @@ jobs:
             "cmake;3.22.1"
 
       - name: Prepare player and build offline export encoder
+        run: python3 scripts/prepare_player_v28.py
+
+      - name: Fix native source formatting
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/src/main/cpp/jni.cpp")
+          p.write_bytes(p.read_bytes().rstrip(b"\r\n") + b"\n")
+          PY
+
+      - name: Bundle and verify Demucs model
+        run: |
+          set -euo pipefail
+          DIR=app/src/main/assets/offline
+          mkdir -p "$DIR"
+          MODEL="$DIR/ggml-model-htdemucs-6s-f16.bin"
+          curl -fL --retry 3 'https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/8f58ac0491bbea657275bcd3e38af1ab3a27bfc9/ggml-model-htdemucs-6s-f16.bin' -o "$MODEL"
+          echo "09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856  $MODEL" | sha256sum -c -
+
+      - name: Configure APK signing
+        env:
+          KS: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/stemplayer.jks"
+          if [ -n "$KS" ]; then
+            printf '%s' "$KS" | base64 -d > "$KEY"
+          else
+            keytool -genkeypair \
+              -keystore "$KEY" \
+              -storetype PKCS12 \
+              -storepass stemdeck-sideload \
+              -keypass stemdeck-sideload \
+              -alias sideload \
+              -keyalg RSA \
+              -keysize 3072 \
+              -validity 10000 \
+              -dname "CN=StemPlayer"
+            echo "::warning::Temporary signing key. Use permanent signing secrets for future updates."
+          fi
+          chmod 600 "$KEY"
+          test -s "$KEY"
+          echo "SIGNING_KEYSTORE_PATH=$KEY" >> "$GITHUB_ENV"
+
+      - name: Build Android APK
+        env:
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon \
+            :app:testReleaseUnitTest \
+            :app:assembleRelease
+
+      - name: Verify APK and bundled offline components
+        run: |
+          set -euo pipefail
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk StemPlayer.apk
+          unzip -tq StemPlayer.apk
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose StemPlayer.apk
+          unzip -p StemPlayer.apk assets/offline/ggml-model-htdemucs-6s-f16.bin | sha256sum | grep -F '09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856'
+          unzip -Z1 StemPlayer.apk | grep -Fx 'lib/arm64-v8a/libstemffmpeg.so'
+          unzip -Z1 StemPlayer.apk | grep -Fx 'assets/licenses/FFmpeg-build.txt'
+          test -s FFmpeg-source.tar.xz
+          test -s FFmpeg-build.txt
+          ls -lh StemPlayer.apk
+
+      - name: Save modified source
+        run: |
+          set -euo pipefail
+          git add -N app/src/main/java/org/stemdeckport/android/server/DeviceMusic.kt
+          git add -N app/src/main/cpp/dr_flac.h
+          git diff --check -- app engine ':(exclude)app/src/main/cpp/dr_flac.h'
+          git -c core.whitespace=-blank-at-eol diff --check -- app/src/main/cpp/dr_flac.h
+          git diff --binary -- app engine > StemPlayer-source.patch
+          echo "PASS: Source verification completed"
+
+      - name: Publish APK and encoder source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "stem-player-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            StemPlayer.apk \
+            StemPlayer-source.patch \
+            FFmpeg-source.tar.xz \
+            FFmpeg-build.txt \
+            --target "$GITHUB_SHA" \
+            --title "StemPlayer V2.8 Original Format Export" \
+            --notes "Offline six-stem separation, native FLAC decoding, adaptive GEMM backend and original-format downloads. Contains a standalone FFmpeg executable licensed under LGPL-2.1-or-later; corresponding source and build configuration are attached. Android runtime and speed verification pending." \
+            --prerelease \
+            --latest=false
