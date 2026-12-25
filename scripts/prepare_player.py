@@ -358,3 +358,76 @@ patch(service,
             }''')
 
 print('StemPlayer diagnostics patches applied')
+
+# V2.2 GPU numerical stability
+
+gpu = Path('engine/compute/gpu.cpp')
+
+patch(gpu,
+    '''        std::memcpy(o.dst, b.map + o.off, o.n * sizeof(float));
+    }
+    return true;''',
+    '''        for (size_t i = 0; i < o.n; ++i)
+        {
+            if (!std::isfinite(b.map[o.off + i]))
+            {
+                g_broken.store(true);
+                d.why = "GPU disabled: invalid numerical output; CPU fallback";
+                return false;
+            }
+        }
+    }
+
+    // Commit outputs only after every buffer passes validation.
+    for (const auto &o : im.outs)
+    {
+        const Buffer &b = im.bufs[o.id];
+        std::memcpy(o.dst, b.map + o.off, o.n * sizeof(float));
+    }
+    return true;''')
+
+patch(gpu,
+    'if (std::fabs(want - out[7 + m + size_t(n) * ldc]) > 1e-3 * (1 + std::fabs(want)))',
+    '''if (!std::isfinite(out[7 + m + size_t(n) * ldc]) ||
+                std::fabs(want - out[7 + m + size_t(n) * ldc]) > 1e-3 * (1 + std::fabs(want)))''')
+
+patch(gpu,
+    'if (std::fabs(std::exp(S[j * 7 + i] - mx) / sum - Sout[j * 7 + i]) > 1e-4)',
+    '''if (!std::isfinite(Sout[j * 7 + i]) ||
+                std::fabs(std::exp(S[j * 7 + i] - mx) / sum - Sout[j * 7 + i]) > 1e-4)''')
+
+native = Path('engine/engine.cpp')
+
+patch(native,
+    '''                demucscpp::model_inference(*model, buffers, stft_buf, cb, 0.0f, 1.0f);
+
+                std::lock_guard<std::mutex> lk(m);''',
+    '''                demucscpp::model_inference(*model, buffers, stft_buf, cb, 0.0f, 1.0f);
+
+                // Validate each segment before mixing or writing.
+                for (int s = 0; s < kNumSources; ++s)
+                {
+                    if (!opts.write[s])
+                        continue;
+
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int i = 0; i < len; ++i)
+                            if (!std::isfinite(
+                                buffers.targets_out(s, ch, padL + i)))
+                                throw std::runtime_error(
+                                    "Invalid samples in segment " +
+                                    std::to_string(k + 1));
+                }
+
+                std::lock_guard<std::mutex> lk(m);''')
+
+patch(service,
+    '''            lap("separate")
+            prepared.delete()''',
+    '''            lap("separate")
+            store.update(id) {
+                it.computeDevice = NativeEngine.computeInfo(useGpu)
+            }
+            prepared.delete()''')
+
+print("PASS: GPU numerical stability patches applied")
