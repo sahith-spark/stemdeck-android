@@ -36,7 +36,7 @@ jobs:
 
       - name: Prepare integrated offline player
         run: |
-          python3 scripts/prepare_player_v26.py
+          python3 scripts/prepare_player_v27.py
 
       - name: Fix native source formatting
         run: |
