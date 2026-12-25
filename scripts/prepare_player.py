@@ -305,3 +305,56 @@ patch(js, '  if (!m.beat) need.push("the beat model for the click track (82 MB)"
 patch(js, '  return `<div class="model-note">The first song downloads ${need.join(" and ")}, once.</div>`;', '  return `<div class="model-note">Preparing the bundled offline model on first use.</div>`;')
 patch(js, 'render();\nloadLibrary();', 'render();\nloadLibrary();\nloadLocalMusic();')
 print('StemPlayer offline patches applied')
+
+# V2.1 diagnostics and storage checks
+
+jobs_js = root/'assets/web/js/shared/jobs.js'
+
+patch(jobs_js,
+    '    status: statusKind(state.status),',
+    '''    status: statusKind(state.status),
+    error: state.error || "",''')
+
+patch(js,
+    'canReimport ? "Track unavailable · tap to reimport" : "Track unavailable · re-upload to restore"',
+    'esc(t.error || (canReimport ? "Track unavailable · tap to reimport" : "Track unavailable · re-upload to restore"))')
+
+patch(js,
+    'const line = failed ? "Failed" :',
+    'const line = failed ? (j.error || "Failed") :')
+
+patch(js,
+    '  state.extractJob.stage = s.stage || s.status;',
+    '''  state.extractJob.stage = s.stage || s.status;
+  state.extractJob.error = s.error || "";
+  state.extractJob.computeDevice = s.compute_device || "";''')
+
+patch(js,
+    'else if (s.status === "error") toast("Extraction failed.");',
+    'else if (s.status === "error") { toast(s.error || "Extraction failed."); loadLibrary(); }')
+
+patch(js,
+    '      _finishExtractJob(jobId);\n    }\n    refreshModels();',
+    '      if (s.status !== "error") _finishExtractJob(jobId);\n    }\n    refreshModels();')
+
+patch(js,
+    '${esc(line)}</div>',
+    '${esc(line + (j.computeDevice && j.computeDevice !== "phone" ? " · " + j.computeDevice : ""))}</div>')
+
+patch(service,
+    '            val sepEnd = if (mp3) 0.92 else 0.99',
+    '''            val requiredBytes = (stats.durationSec * 176400.0 * selected.size * (if (mp3) 1.3 else 1.0)).toLong() + 128L * 1024 * 1024
+            val freeBytes = stemsDir.usableSpace
+            if (freeBytes < requiredBytes) throw java.io.IOException(
+                "Not enough storage: need ${requiredBytes / (1024 * 1024)} MB, available ${freeBytes / (1024 * 1024)} MB.")
+            val sepEnd = if (mp3) 0.92 else 0.99''')
+
+patch(service,
+    '            lap("separate")',
+    '''            lap("separate")
+            prepared.delete()
+            if (selected.any { !rms[NativeEngine.SOURCES.indexOf(it)].isFinite() }) {
+                throw IllegalStateException("Invalid inference samples. Try CPU-only processing.")
+            }''')
+
+print('StemPlayer diagnostics patches applied')
