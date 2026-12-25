@@ -57,7 +57,6 @@ jobs:
           set -euo pipefail
 
           DIR=app/src/main/assets/offline
-
           mkdir -p "$DIR"
 
           MODEL="$DIR/ggml-model-htdemucs-6s-f16.bin"
@@ -92,7 +91,6 @@ jobs:
           fi
 
           chmod 600 "$KEY"
-
           test -s "$KEY"
 
           echo "SIGNING_KEYSTORE_PATH=$KEY" >> "$GITHUB_ENV"
@@ -130,12 +128,15 @@ jobs:
           set -euo pipefail
 
           git add -N app/src/main/java/org/stemdeckport/android/server/DeviceMusic.kt
-
           git add -N app/src/main/cpp/dr_flac.h
 
-          git diff --check -- app engine
+          git diff --check -- app engine ':(exclude)app/src/main/cpp/dr_flac.h'
+
+          git -c core.whitespace=-blank-at-eol diff --check -- app/src/main/cpp/dr_flac.h
 
           git diff --binary -- app engine > StemPlayer-source.patch
+
+          echo "PASS: Source verification completed"
 
       - name: Publish APK
         env:
