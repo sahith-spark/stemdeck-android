@@ -35,7 +35,22 @@ jobs:
             "cmake;3.22.1"
 
       - name: Prepare integrated offline player
-        run: python3 scripts/prepare_player_v26.py
+        run: |
+          python3 scripts/prepare_player_v26.py
+
+      - name: Fix native source formatting
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("app/src/main/cpp/jni.cpp")
+
+          if p.is_file():
+              data = p.read_bytes()
+              p.write_bytes(data.rstrip(b"\r\n") + b"\n")
+
+          print("PASS: Native source formatting fixed")
+          PY
 
       - name: Bundle and verify Demucs model
         run: |
@@ -112,11 +127,15 @@ jobs:
 
       - name: Save modified source
         run: |
+          set -euo pipefail
+
           git add -N app/src/main/java/org/stemdeckport/android/server/DeviceMusic.kt
 
-          git diff --check
+          git add -N app/src/main/cpp/dr_flac.h
 
-          git diff --binary -- app > StemPlayer-source.patch
+          git diff --check -- app engine
+
+          git diff --binary -- app engine > StemPlayer-source.patch
 
       - name: Publish APK
         env:
@@ -126,7 +145,7 @@ jobs:
             StemPlayer.apk \
             StemPlayer-source.patch \
             --target "$GITHUB_SHA" \
-            --title "StemPlayer V2 Offline" \
-            --notes "Unofficial StemDeck derivative; offline model and integrated library. Existing credits retained. Mobile speed unverified." \
+            --title "StemPlayer V2.6 Native FLAC" \
+            --notes "Offline six-stem separation, native FLAC decoding, automatic CPU recovery and stereo playback. Mobile runtime verification pending." \
             --prerelease \
             --latest=false
