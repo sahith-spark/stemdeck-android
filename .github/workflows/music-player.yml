@@ -35,7 +35,7 @@ jobs:
             "cmake;3.22.1"
 
       - name: Prepare integrated offline player
-        run: python3 scripts/prepare_player.py
+        run: python3 "scripts/prepare_player (7).py"
 
       - name: Bundle and verify Demucs model
         run: |
