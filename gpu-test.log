@@ -1,0 +1,13 @@
+GPU: llvmpipe (LLVM 22.1.2, 256 bits) (Vulkan 1.4)
+gemm NN M=64 N=64 K=16 alpha=1.00 beta=0.00: rel err 0.00e+00, 0.1 ms  ok
+gemm NN M=100 N=37 K=53 alpha=1.00 beta=0.00: rel err 1.02e-07, 0.2 ms  ok
+gemm NT M=2688 N=384 K=384 alpha=1.00 beta=0.00: rel err 7.67e-07, 56.1 ms  ok
+gemm TN M=300 N=48 K=280 alpha=1.00 beta=0.00: rel err 3.57e-07, 1.1 ms  ok
+gemm NT M=280 N=300 K=48 alpha=1.00 beta=0.00: rel err 0.00e+00, 1.1 ms  ok
+gemm TT M=65 N=129 K=77 alpha=0.50 beta=0.25: rel err 1.28e-07, 0.5 ms  ok
+gemm NN M=48 N=20000 K=48 alpha=1.00 beta=1.00: rel err 0.00e+00, 12.3 ms  ok
+gemm NN M=1 N=1 K=1 alpha=1.00 beta=0.00: rel err 0.00e+00, 0.1 ms  ok
+gemm NN M=192 N=4000 K=96 alpha=1.00 beta=1.00: rel err 0.00e+00, 13.4 ms  ok
+attention T=300 S=280 C=384 heads=8: rel err 7.17e-07, GPU 40 ms, CPU 1 ms  ok
+attention T=2688 S=2688 C=384 heads=8: rel err 2.57e-06, GPU 1293 ms, CPU 71 ms  ok
+all ok
