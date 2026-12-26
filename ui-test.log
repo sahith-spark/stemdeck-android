@@ -1,0 +1,56 @@
+ok   640: beat strip shown for a song with a grid
+ok   640: one tick per beat (46)
+ok   640: one bar mark every 4 beats (12)
+ok   640: click toggles on
+ok   640: click setting saved to the app
+ok   640: clicks scheduled while playing (4)
+ok   640: accent saved
+ok   640: double time selected
+ok   640: a 1-bar count-in with the click off (3 clicks)
+ok   640: beat grid summary
+ok   640: ZIP asks for the active stems (['/api/jobs/a1b2c3d4e5f6/stems/all.zip?stems=drums%2Cbass%2Cvocals'])
+ok   640: mix export carries the click options
+ok   640: no click controls without a grid
+ok   640: says why there is no grid
+ok   640: first-download note on Extract
+ok   640: Extract button above the mini player (439 <= 508)
+ok   640: no script errors []
+ok   640: no requests leave the phone []
+ok   740: beat strip shown for a song with a grid
+ok   740: one tick per beat (46)
+ok   740: one bar mark every 4 beats (12)
+ok   740: click toggles on
+ok   740: click setting saved to the app
+ok   740: clicks scheduled while playing (3)
+ok   740: accent saved
+ok   740: double time selected
+ok   740: a 1-bar count-in with the click off (3 clicks)
+ok   740: beat grid summary
+ok   740: ZIP asks for the active stems (['/api/jobs/a1b2c3d4e5f6/stems/all.zip?stems=drums%2Cbass%2Cvocals'])
+ok   740: mix export carries the click options
+ok   740: no click controls without a grid
+ok   740: says why there is no grid
+ok   740: first-download note on Extract
+ok   740: Extract button above the mini player (539 <= 608)
+ok   740: no script errors []
+ok   740: no requests leave the phone []
+ok   832: beat strip shown for a song with a grid
+ok   832: one tick per beat (46)
+ok   832: one bar mark every 4 beats (12)
+ok   832: click toggles on
+ok   832: click setting saved to the app
+ok   832: clicks scheduled while playing (3)
+ok   832: accent saved
+ok   832: double time selected
+ok   832: a 1-bar count-in with the click off (3 clicks)
+ok   832: beat grid summary
+ok   832: ZIP asks for the active stems (['/api/jobs/a1b2c3d4e5f6/stems/all.zip?stems=drums%2Cbass%2Cvocals'])
+ok   832: mix export carries the click options
+ok   832: no click controls without a grid
+ok   832: says why there is no grid
+ok   832: first-download note on Extract
+ok   832: Extract button above the mini player (631 <= 700)
+ok   832: no script errors []
+ok   832: no requests leave the phone []
+
+All UI checks passed.
