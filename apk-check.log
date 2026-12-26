@@ -1,0 +1,16 @@
+library                                                    size  stored   align offset%16K
+lib/arm64-v8a/libc++_shared.so                            1.29M   False   16384       7384 
+lib/arm64-v8a/libmp3lame.so                               0.33M   False   16384       4404 
+lib/arm64-v8a/libonnxruntime.so                          34.21M   False   16384       9430 
+lib/arm64-v8a/libonnxruntime4j_jni.so                     0.09M   False   16384       3006 
+lib/arm64-v8a/libsdengine.so                              1.01M   False   16384      15974 
+
+APK 20.1 MB, native libraries 13.9 MB of it
+library                                                    size  stored   align offset%16K
+lib/x86_64/libc++_shared.so                               1.25M   False   16384       7381 
+lib/x86_64/libmp3lame.so                                  0.37M   False   16384      13880 
+lib/x86_64/libonnxruntime.so                             40.83M   False   16384       6820 
+lib/x86_64/libonnxruntime4j_jni.so                        0.09M   False   16384       8586 
+lib/x86_64/libsdengine.so                                 1.32M   False   16384       4887 
+
+APK 22.3 MB, native libraries 16.1 MB of it
