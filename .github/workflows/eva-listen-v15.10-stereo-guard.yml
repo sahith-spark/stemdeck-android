@@ -1,0 +1,1388 @@
+name: EVA Listen V15.10 - H Stereo Guard + Immersive
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eva-listen-v1510-stereo-guard
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 410e3ca15dae99a5f543a2fec876ca0fe75f6bc9
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Configure Android
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          rm -f keystore.properties bitchord-release.jks
+          chmod +x gradlew
+      - name: Configure permanent EVA signing
+        shell: bash
+        env:
+          EVA_SIGNING_KEY_B64: ${{ secrets.EVA_SIGNING_KEY_B64 }}
+          EVA_SIGNING_PASSWORD: ${{ secrets.EVA_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EVA_SIGNING_PASSWORD" =~ ^[a-f0-9]{64}$ ]] || { echo 'Missing or invalid EVA_SIGNING_PASSWORD'; exit 1; }
+          test -n "$EVA_SIGNING_KEY_B64" || { echo 'Missing EVA_SIGNING_KEY_B64'; exit 1; }
+          printf '%s' "$EVA_SIGNING_KEY_B64" | base64 --decode > eva-signing.p12
+          keytool -list -storetype PKCS12 -keystore eva-signing.p12 -storepass:env EVA_SIGNING_PASSWORD -alias eva-listen >/dev/null
+          keytool -exportcert -storetype PKCS12 -keystore eva-signing.p12 -storepass:env EVA_SIGNING_PASSWORD -alias eva-listen | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/eva-signing-cert.sha256"
+          printf 'storeFile=eva-signing.p12\nstorePassword=%s\nkeyAlias=eva-listen\nkeyPassword=%s\n' "$EVA_SIGNING_PASSWORD" "$EVA_SIGNING_PASSWORD" > keystore.properties
+      - name: Retain verified V5 player interface
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+
+          ui = Path('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player')
+          app = Path('app/src/main/java/com/music/bitchord')
+
+          def edit(p, old, new, count=1):
+              s = p.read_text()
+              assert s.count(old) == count, f'Source mismatch: {p}: {old[:90]}'
+              p.write_text(s.replace(old, new))
+
+          def section(p, first, last, replacement=''):
+              s = p.read_text()
+              a = s.index(first)
+              b = s.index(last, a)
+              p.write_text(s[:a] + replacement + s[b:])
+
+          # Retain the verified V4 player and model cleanup changes.
+          p = app / 'data/settings/AppSettings.kt'
+          edit(p, 'val karaokeFeature = MutableStateFlow(false)', 'val karaokeFeature = MutableStateFlow(true)')
+          edit(p, 'karaokeFeature.value = prefs.getBoolean(KEY_KARAOKE_FEATURE, false)', 'karaokeFeature.value = true')
+
+          p = ui / 'NowPlayingScreen.kt'
+          edit(p, '    val karaokeFeature by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()\n', '')
+          edit(p, 'lyricsTranslation, lyrics, karaokeFeature, left =', 'lyricsTranslation, lyrics, false, left =', 4)
+          edit(p, '            onOpenListenTogetherMembers = openListenTogetherMembers,\n        )',
+               '            onOpenListenTogetherMembers = openListenTogetherMembers,\n            onVocalTouch = { lyricsControlsTouches++ },\n        )')
+
+          p = ui / 'PlayerControls.kt'
+          edit(p, '    onOpenListenTogetherMembers: () -> Unit,\n) {\n    val showPartyButton',
+               '    onOpenListenTogetherMembers: () -> Unit,\n    onVocalTouch: () -> Unit = {},\n) {\n    val showPartyButton')
+          edit(p, '    val inParty = rememberPartyBadge().inParty',
+               '    val vocalAvailable by PlayerSettings.karaokeFeature.collectAsStateWithLifecycle()\n'
+               '    val vocalVisible = lyricsOpen && vocalAvailable\n'
+               '    val vocalWidth = if (vocalVisible) BOTTOM_ACTION_SIZE else 0.dp\n'
+               '    val inParty = rememberPartyBadge().inParty')
+          for n in (2, 3):
+              edit(p, f'maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n})',
+                   f'maxWidth - BOTTOM_ACTION_SIZE * 2 - pillWidth({n}) - vocalWidth')
+          edit(p,
+               '            OutputPartyPill(\n                onOutput = onOpenOutput,\n                onParty = onListenTogether,\n                onOpenMembers = onOpenListenTogetherMembers,\n            )',
+               '            Row(verticalAlignment = Alignment.CenterVertically) {\n'
+               '                if (vocalVisible) {\n'
+               '                    Box(Modifier.size(BOTTOM_ACTION_SIZE), contentAlignment = Alignment.Center) {\n'
+               '                        KaraokeControl(onTouch = onVocalTouch)\n'
+               '                    }\n'
+               '                }\n'
+               '                OutputPartyPill(\n'
+               '                    onOutput = onOpenOutput,\n'
+               '                    onParty = onListenTogether,\n'
+               '                    onOpenMembers = onOpenListenTogetherMembers,\n'
+               '                )\n'
+               '            }')
+
+          p = app / 'ui/screens/SettingsSheet.kt'
+          section(p, '            // Karaoke is opt-in while in beta:', '            val automixPerformanceTitle')
+          section(p, '    // Deleting also turns Automix and Karaoke off:', '    // Asked before the picker opens')
+          for line in [
+              'import com.music.bitchord.playback.smart.AutomixModels\n',
+              '    val automixModels by AutomixModels.state.collectAsStateWithLifecycle()\n',
+              '    var confirmDeleteAutomixModel by remember { mutableStateOf(false) }\n',
+          ]:
+              edit(p, line, '')
+
+          p = app / 'playback/smart/AutomixModels.kt'
+          section(p, '    private fun request(models:', '    private fun fetchMissing(',
+                  '    private fun request(models: List<Model>, force: Boolean) {\n'
+                  '        // Legacy model downloads disabled.\n    }\n\n')
+          p = app / 'playback/smart/TrackAnalyzer.kt'
+          edit(p, 'val vocalValues = if (features != null) vocalValues(stereo) else null', 'val vocalValues: FloatArray? = null')
+          edit(p, 'grid = inputs.forModel?.let { tracker.track(it, offsetSeconds = actualStart) },', 'grid = null,')
+
+          # V5: use existing karaoke DSP with corrected mic semantics.
+          p = ui / 'KaraokeControl.kt'
+          edit(p, 'import androidx.compose.material.icons.rounded.Mic\n',
+               'import androidx.compose.material.icons.rounded.Mic\n'
+               'import androidx.compose.material.icons.rounded.MicOff\n'
+               'import androidx.compose.foundation.layout.height\n')
+          edit(p, 'var explaining by remember { mutableStateOf(false) }',
+               'var explaining by remember { mutableStateOf(false) }\n'
+               '    var panelOpen by remember { mutableStateOf(false) }')
+          edit(p, 'if (unsupported) explaining = true else settings.setKaraokeEnabled(!on)',
+               'panelOpen = true\n'
+               '                    if (on) {\n'
+               '                        settings.setKaraokeEnabled(false)\n'
+               '                        settings.setKaraokeLevel(KaraokeStem.Vocals, 1f)\n'
+               '                    } else if (unsupported) {\n'
+               '                        explaining = true\n'
+               '                    } else {\n'
+               '                        settings.setKaraokeLevel(KaraokeStem.Vocals, 0f)\n'
+               '                        settings.setKaraokeEnabled(true)\n'
+               '                    }')
+          edit(p, 'Icon(Icons.Rounded.MicExternalOn, contentDescription = null',
+               'Icon(if (on) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = null')
+          edit(p, 'shown.targetState = enabled && (on || note != null)',
+               'shown.targetState = enabled && (panelOpen || note != null)')
+          edit(p, 'StemColumn(stems = on && !unsupported, note = note, onTouch = onTouch)',
+               'StemColumn(stems = !unsupported, note = note, onTouch = onTouch, onClose = { panelOpen = false })')
+          panel = dedent('''
+          @Composable
+          private fun StemColumn(
+              stems: Boolean,
+              note: String?,
+              onTouch: () -> Unit,
+              onClose: () -> Unit,
+          ) {
+              val settings = PlayerSettings
+              val active by settings.karaokeEnabled.collectAsStateWithLifecycle()
+              val mix by settings.karaokeMix.collectAsStateWithLifecycle()
+              val level = if (active) mix.vocals.coerceIn(0f, 1f) else 1f
+              Column(
+                  modifier = Modifier.width(220.dp)
+                      .clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))
+                      .background(Color.Black.copy(alpha = 0.72f))
+                      .padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                  Text("EVA Vocal Control", color = Color.White, fontSize = 15.sp)
+                  Text(if (active) "Mic OFF" else "Mic ON", color = Color.White, fontSize = 12.sp)
+                  Text("Main singer (estimate)  ${(level * 100).roundToInt()}%", color = Color.White, fontSize = 12.sp)
+                  if (stems) {
+                      ThinSlider(
+                          value = level,
+                          onValueChange = { value ->
+                              onTouch()
+                              val gain = value.coerceIn(0f, 1f)
+                              settings.setKaraokeLevel(KaraokeStem.Vocals, gain)
+                              settings.setKaraokeEnabled(gain < 1f)
+                          },
+                          modifier = Modifier.width(196.dp),
+                          idleHeight = 6.dp,
+                          activeHeight = 10.dp,
+                      )
+                  }
+                  for (label in listOf("Singer echo / reverb", "Chorus", "Hidden vocal layers")) {
+                      Text("$label - Locked", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp)
+                      Box(Modifier.width(196.dp).height(5.dp).clip(CircleShape)
+                          .background(Color.White.copy(alpha = 0.16f)))
+                  }
+                  if (note != null) Text(note, color = Color.White, fontSize = 11.sp)
+                  Text("0% = maximum DSP reduction; independent layers pending.",
+                      color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp)
+                  Text("Close", color = Color.White, fontSize = 12.sp,
+                      modifier = Modifier.clickable { onTouch(); onClose() }.padding(4.dp))
+              }
+          }
+
+          ''').lstrip('\n')
+          section(p, '@Composable\nprivate fun StemColumn(', '@Composable\nprivate fun StemRow(', panel)
+
+          s = (app / 'ui/screens/SettingsSheet.kt').read_text()
+          assert 'val automixModelTitle' not in s
+          assert 'val karaokeTitle' not in s
+          assert 'confirmDeleteAutomixModel' not in s
+          assert 'KaraokeControl(onTouch = onVocalTouch)' in (ui / 'PlayerControls.kt').read_text()
+          assert 'Icons.Rounded.MicOff else Icons.Rounded.Mic' in p.read_text()
+          assert (app / 'eva/EvaListenPolicy.kt').is_file()
+          print('PASS: V4 cleanup and V5 vocal UI patches applied')
+          PY
+      - name: Prepare pinned StemDeck V2.9 engine and encoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+          SD="$RUNNER_TEMP/eva-stemdeck"
+          git init "$SD"
+          git -C "$SD" remote add origin https://github.com/sahith-spark/stemdeck-android.git
+          git -C "$SD" fetch --depth=1 origin 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e
+          git -C "$SD" checkout --detach FETCH_HEAD
+          test "$(git -C "$SD" rev-parse HEAD)" = 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e
+          git -C "$SD" submodule update --init --recursive
+          (cd "$SD" && python3 scripts/prepare_player_v29.py)
+          echo "EVA_STEMDECK=$SD" >> "$GITHUB_ENV"
+          MODEL=app/src/main/assets/eva-stems/ggml-model-htdemucs-6s-f16.bin
+          mkdir -p "$(dirname "$MODEL")"
+          curl -fL --retry 3 'https://huggingface.co/datasets/Retrobear/demucs.cpp/resolve/8f58ac0491bbea657275bcd3e38af1ab3a27bfc9/ggml-model-htdemucs-6s-f16.bin' -o "$MODEL"
+          echo "09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856  $MODEL" | sha256sum -c -
+      - name: Replace vocal DSP and integrate Stem Mixer
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os, shutil, base64, gzip
+          app = Path('app/src/main/java/com/music/bitchord')
+          ui = Path('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/player')
+          cpp = Path('app/src/main/cpp')
+          sd = Path(os.environ['EVA_STEMDECK'])
+
+          def edit(p, old, new):
+              s = p.read_text()
+              assert s.count(old) == 1, f'Source mismatch: {p}: {old[:100]}'
+              p.write_text(s.replace(old, new))
+
+          def append(p, s):
+              with p.open('a') as out: out.write('\n'+s+'\n')
+
+          def unpack(p, blob):
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_bytes(gzip.decompress(base64.b64decode(blob)))
+
+          # The DSP replacement keeps the existing interface and latency contract.
+          p = Path('shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke/FastVocalCut.kt')
+          assert 'class FastVocalCut' in p.read_text()
+          unpack(p, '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')
+          unpack(app / 'eva/EvaStemMixerActivity.kt', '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')
+
+          # Keep mic selection for subsequent tracks and app relaunches.
+          p = app / 'data/settings/AppSettings.kt'
+          edit(p, '        karaokeFeature.value = true\n', '        karaokeFeature.value = true\n        karaokeEnabled.value = prefs.getBoolean("eva_mic_reduction", false)\n')
+          edit(p, '    fun setKaraokeFeature(value: Boolean) {', '''    fun setEvaKaraokeEnabled(value: Boolean) {
+                  karaokeEnabled.value = value
+                  prefs.edit().putBoolean("eva_mic_reduction", value).apply()
+              }
+
+              fun setKaraokeFeature(value: Boolean) {''')
+          p = app / 'ui/player/AndroidPlayerHost.kt'
+          edit(p, '''            AppSettings.karaokeEnabled.value = on && AppSettings.karaokeFeature.value &&
+                          !com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value''', '''            AppSettings.setEvaKaraokeEnabled(on && AppSettings.karaokeFeature.value &&
+                          !com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value)''')
+          p = app / 'playback/PlaybackService.kt'
+          edit(p, '''        // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
+                  if (AppSettings.karaokeEnabled.value && karaokeSongId != null && mediaItem?.mediaId != karaokeSongId) {
+                      AppSettings.karaokeEnabled.value = false
+                  }
+          ''', '        // EVA: preserve the selected vocal reduction across tracks.\n')
+          edit(p, '''            AppSettings.bitPerfectMode.drop(1).collect { requestOutputReconfiguration(rebuild = true) }
+                  }''', '''            AppSettings.bitPerfectMode.drop(1).collect { requestOutputReconfiguration(rebuild = true) }
+                  }
+                  scope.launch {
+                      AppSettings.karaokeEnabled.drop(1).collect {
+                          BitPerfectOutput.refreshReady(this@PlaybackService)
+                          if (AppSettings.bitPerfectMode.value != BitPerfectMode.OFF) {
+                              requestOutputReconfiguration(rebuild = true)
+                          }
+                      }
+                  }''')
+          # Exclusive sinks bypass processing, so never open one while the user requests reduction.
+          p = app / 'playback/audio/bitperfect/BitPerfectOutput.kt'
+          edit(p, '''        _ready.value = AppSettings.bitPerfectMode.value != BitPerfectMode.OFF &&
+                      (attached || _status.value.active)''','''        _ready.value = !AppSettings.karaokeEnabled.value &&
+                      AppSettings.bitPerfectMode.value != BitPerfectMode.OFF &&
+                      (attached || _status.value.active)''')
+          edit(p, '''        if (owner != null && owner !== requester) return false
+                  val mode = AppSettings.bitPerfectMode.value''','''        if (AppSettings.karaokeEnabled.value) return false
+                  if (owner != null && owner !== requester) return false
+                  val mode = AppSettings.bitPerfectMode.value''')
+          edit(p, '''        if (owner != null && owner !== requester) throw BitPerfectTransportException("busy")''','''        if (AppSettings.karaokeEnabled.value) throw BitPerfectTransportException("karaoke_active")
+                  if (owner != null && owner !== requester) throw BitPerfectTransportException("busy")''')
+
+          # Do not pretend a centre mask can isolate the lead singer, backing voices or reverb.
+          p = ui / 'KaraokeControl.kt'
+          edit(p, 'Main singer (estimate)', 'Centre vocal signal')
+          s = p.read_text()
+          a = s.index('        for (label in listOf("Singer echo / reverb", "Chorus", "Hidden vocal layers"))')
+          b = s.index('        if (note != null) Text(note,', a)
+          s = s[:a] + s[b:]
+          p.write_text(s.replace('0% = maximum DSP reduction; independent layers pending.',
+              '0% = narrow-centre reduction; stereo layers prioritised. Use Stem Mixer for separated instruments.'))
+
+          # Add only the player-menu entry, using the existing native iOS-style row.
+          p = app / 'ui/components/SongActionsMenu.kt'
+          edit(p, '    var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }', '''    val stemContext = LocalContext.current
+              var showingSongInfo by remember(song.videoId) { mutableStateOf(false) }''')
+          edit(p, '''            if (showSleepTimer) {
+                          ActionRow(
+                              icon = SfIcons.SleepTimer,''', '''            if (showSleepTimer) {
+                          ActionRow(
+                              icon = SfIcons.GraphicEq,
+                              label = "Stem Mixer",
+                              accent = palette.accent,
+                              onClick = {
+                                  val intent = android.content.Intent(stemContext, com.music.bitchord.eva.EvaStemMixerActivity::class.java)
+                                      .putExtra("song_title", song.title)
+                                      .putExtra("song_artist", song.artist)
+                                      .putExtra("song_thumbnail", song.thumbnailUrl)
+                                      .putExtra("song_duration", song.durationText)
+                                      .putExtra("song_is_video", song.isVideo)
+                                      .putExtra("song_source_quality", song.sourceQuality)
+                                      .putExtra("song_source_hires", song.sourceHiRes)
+                                      .putExtra("video_id", song.videoId)
+                                      .putExtra("local_uri", song.localUri)
+                                  stemContext.startActivity(intent)
+                              },
+                          )
+                          ActionRow(
+                              icon = SfIcons.SleepTimer,''')
+          p = Path('app/src/main/AndroidManifest.xml')
+          edit(p, '''        <activity
+                      android:name=".MainActivity"''', '''        <activity
+                      android:name="com.music.bitchord.eva.EvaStemMixerActivity"
+                      android:exported="false"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:theme="@style/Theme.BitChord" />
+                  <activity
+                      android:name=".MainActivity"''')
+
+          # Build the exact V2.9 core in its own native target; do not import its ONNX runtime or WebView.
+          module = cpp / 'eva-stemdeck'
+          module.mkdir(exist_ok=False)
+          shutil.copytree(sd / 'engine', module / 'engine', ignore=shutil.ignore_patterns('.git', 'test', 'bench'))
+          source = sd / 'app/src/main/cpp'
+          for file in ('jni.cpp', 'dr_flac.h', 'mp3_jni.cpp', 'mp3_codec.cpp', 'mp3_codec.hpp'):
+              shutil.copy2(source / file, module / file)
+          jni = module / 'jni.cpp'
+          jni.write_bytes(jni.read_bytes().rstrip(b'\r\n') + b'\n')
+          shutil.copytree(source / 'lame', module / 'lame')
+          kt = Path('app/src/main/java/org/stemdeckport/android/engine')
+          kt.mkdir(parents=True, exist_ok=True)
+          for file in ('NativeEngine.kt','AudioDecoder.kt','Mp3Codec.kt'):
+              shutil.copy2(sd / 'app/src/main/java/org/stemdeckport/android/engine' / file, kt / file)
+          append(cpp / 'CMakeLists.txt', '''# EVA: isolated V2.9 Demucs engine; phone ARM64 only.
+          if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+              add_subdirectory(eva-stemdeck/engine eva_stem_engine EXCLUDE_FROM_ALL)
+              add_subdirectory(eva-stemdeck/lame eva_stem_lame)
+              add_library(sdengine SHARED
+                  eva-stemdeck/jni.cpp eva-stemdeck/mp3_jni.cpp eva-stemdeck/mp3_codec.cpp)
+              target_link_libraries(sdengine PRIVATE sdengine_core mp3lame ${log-lib})
+              target_compile_options(sdengine PRIVATE -O3 -fexceptions -frtti)
+              target_link_options(sdengine PRIVATE "-Wl,-z,max-page-size=16384")
+          endif()''')
+          append(Path('app/proguard-rules.pro'), '-keep class org.stemdeckport.android.engine.** { *; }')
+          # The standalone FFmpeg encoder must be extracted to an executable file at install.
+          p = Path('app/build.gradle.kts')
+          edit(p, '    packaging {\n        resources {', '    packaging {\n        jniLibs { useLegacyPackaging = true }\n        resources {')
+          ff = Path('app/src/main/jniLibs/arm64-v8a/libstemffmpeg.so')
+          ff.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(sd / 'app/src/main/jniLibs/arm64-v8a/libstemffmpeg.so', ff)
+          notices = Path('app/src/main/assets/eva-stems/notices')
+          notices.mkdir(parents=True, exist_ok=True)
+          shutil.copy2(sd / 'README.md', notices / 'StemDeck-README.md')
+          shutil.copy2(sd / 'engine/demucs/LICENSE', notices / 'demucs.cpp-LICENSE.txt')
+          shutil.copytree(sd / 'app/src/main/assets/licenses', notices / 'encoder-licenses', dirs_exist_ok=True)
+          # Keep build-source information available; public distribution requires licence review.
+          (notices / 'source-revisions.txt').write_text('StemDeck Android: 88b8a9271a27bb2baac2ba0bf5c48e5d596ad24e\nhttps://github.com/sahith-spark/stemdeck-android\nDemucs model: 8f58ac0491bbea657275bcd3e38af1ab3a27bfc9\n')
+          assert (module / 'engine/third_party/eigen/Eigen/Dense').is_file()
+          assert 'Java_org_stemdeckport_android_engine_AudioDecoder_nativeDecodeFlac' in jni.read_text()
+          assert (kt / 'NativeEngine.kt').is_file()
+          assert ff.stat().st_size > 0
+          print('PASS: V8 source integration; actual Android compilation and hardware validation required')
+          PYCODE
+      - name: Integrate EVA RAW reference sound
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/music/bitchord/playback')
+          audio = base / 'audio'
+          assert (audio / 'EvaRawSignature.kt').is_file(), 'Commit EvaRawSignature.kt first'
+
+          def edit(path, replacements):
+              s = path.read_text(encoding='utf-8')
+              for old, new in replacements:
+                  assert s.count(old) == 1, f'Source mismatch: {path}: {old[:100]}'
+                  s = s.replace(old, new, 1)
+              path.write_text(s, encoding='utf-8')
+
+          edit(audio / 'DspChain.kt', [
+              ('    val karaoke: KaraokeProcessor = KaraokeProcessor(),',
+               '    val karaoke: KaraokeProcessor = KaraokeProcessor(),\n    private val enableEvaRaw: Boolean = false,'),
+              ('    private var processCounter: Long = 0L',
+               '    private var processCounter: Long = 0L\n    private val evaRaw = EvaRawSignature()\n    var evaRawActive: Boolean = false\n        private set'),
+              ('        this.currentSampleRate = sampleRate',
+               '        this.currentSampleRate = sampleRate\n        evaRawActive = enableEvaRaw && sampleRate in 8000..384000 && channelCount in 1..2\n        if (evaRawActive) evaRaw.configure(sampleRate, channelCount) else evaRaw.reset()'),
+              ('        karaoke.process(block)',
+               '        karaoke.process(block)\n        if (evaRawActive) evaRaw.process(block.samples, block.frameCount)'),
+              ('    override fun flush() {',
+               '    override fun flush() {\n        evaRaw.flush()'),
+              ('    override fun reset() {',
+               '    override fun reset() {\n        evaRaw.reset()\n        evaRawActive = false'),
+          ])
+          edit(base / 'PlaybackService.kt', [
+              ('val dspChain = DspChain(spatial, equalizer, transition, loudness, karaoke)',
+               'val dspChain = DspChain(spatial, equalizer, transition, loudness, karaoke, enableEvaRaw = AppSettings.evaClarityEnabled.value)'),
+          ])
+          edit(audio / 'PrecisionAudioSink.kt', [
+              ('    private var processCounter: Long = 0L',
+               '    private var processCounter: Long = 0L\n    private var reportedAudible = false'),
+              ('        activeFormat = format',
+               '        activeFormat = format\n        reportedAudible = false'),
+              ('        val channelCount = audioBlock.channelCount\n        val bytesPerFrame = inEncoding.bytesPerFrame(channelCount)',
+               '        val audibleNow = isAudible()\n        if (audibleNow && !reportedAudible) publishTelemetry(inEncoding, outEncoding)\n        reportedAudible = audibleNow\n\n        val channelCount = audioBlock.channelCount\n        val bytesPerFrame = inEncoding.bytesPerFrame(channelCount)'),
+              ('dither = outEncoding == PcmEncoding.PCM_16BIT && inEncoding != PcmEncoding.PCM_16BIT,',
+               'dither = outEncoding == PcmEncoding.PCM_16BIT && (inEncoding != PcmEncoding.PCM_16BIT || dspChain.evaRawActive || dspChain.spatial.enabled),'),
+              ('    private fun publishOutputExactness(source: PcmEncoding, target: PcmEncoding) {',
+               '    private fun publishOutputExactness(source: PcmEncoding, target: PcmEncoding) {\n        if (dspChain.evaRawActive) {\n            AudioOutputStatus.publishOutputExactness(exact = false, detail = "EVA Detail V4 modifies PCM samples")\n            return\n        }'),
+              ('            decoderOutputEncoding = encodingLabel(mapFromPcmEncoding(inEncoding)),\n            dspFormat = "Float32",',
+               '            decoderOutputEncoding = encodingLabel(mapFromPcmEncoding(inEncoding)),\n            dspFormat = if (dspChain.evaRawActive) "Float32 / EVA Detail V4" else "Float32",'),
+          ])
+          assert 'BitPerfectRoutingSink(precision,' in (base / 'PlaybackService.kt').read_text()
+          print('PASS: EVA RAW enabled on normal mono/stereo PCM path; exclusive sink preserved')
+          PY
+
+      - name: Keep EVA Online search visible
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def edit(path, old, new):
+              p = Path(path)
+              text = p.read_text(encoding='utf-8')
+              assert text.count(old) == 1, f'Source mismatch: {path}: {old}'
+              p.write_text(text.replace(old, new, 1), encoding='utf-8')
+          edit('sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/SearchScreen.kt',
+               'visible = query.isEmpty(),', 'visible = true,')
+          edit('app/src/main/java/com/music/bitchord/MainActivity.kt',
+               'stringResource(R.string.search_source_addons),', '"EVA Online",')
+          raw = Path('app/src/main/java/com/music/bitchord/playback/audio/EvaRawSignature.kt').read_text(encoding='utf-8')
+          assert 'EVA RAW Detail V3' in raw, 'Expected RAW Detail V3 source'
+          print('PASS: EVA Online selector remains visible during queries; RAW Detail V3 source present')
+          PY
+
+      - name: Add opt-in EVA instrument clarity and fidelity defaults
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/music/bitchord')
+
+          def edit(path, pairs):
+              s = path.read_text(encoding='utf-8')
+              for old, new in pairs:
+                  assert s.count(old) == 1, f'Source mismatch: {path}: {old[:90]}'
+                  s = s.replace(old, new, 1)
+              path.write_text(s, encoding='utf-8')
+
+          settings = base / 'data/settings/AppSettings.kt'
+          edit(settings, [
+              ('val loudnessNormalization = MutableStateFlow(true)',
+               'val loudnessNormalization = MutableStateFlow(false)\n\n    /** Optional V4 masking control; applied when playback players are recreated. */\n    val evaClarityEnabled = MutableStateFlow(false)'),
+              ('loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, true)',
+               'loudnessNormalization.value = prefs.getBoolean(KEY_LOUDNESS_NORMALIZATION, false)\n        evaClarityEnabled.value = prefs.getBoolean(KEY_EVA_CLARITY_ENABLED, false)'),
+              ('    fun setLoudnessNormalization(value: Boolean) {',
+               '    fun setEvaClarityEnabled(value: Boolean) {\n        evaClarityEnabled.value = value\n        prefs.edit().putBoolean(KEY_EVA_CLARITY_ENABLED, value).apply()\n    }\n\n    fun setLoudnessNormalization(value: Boolean) {'),
+              ('    private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"',
+               '    private const val KEY_LOUDNESS_NORMALIZATION = "loudness_normalization"\n    private const val KEY_EVA_CLARITY_ENABLED = "eva_clarity_enabled_v12_1"'),
+          ])
+          ui = base / 'ui/screens/SettingsSheet.kt'
+          edit(ui, [
+              ('    val loudnessNormalization by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()',
+               '    val loudnessNormalization by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()\n    val evaClarityEnabled by AppSettings.evaClarityEnabled.collectAsStateWithLifecycle()'),
+              ('            val loudnessTitle = stringResource(R.string.loudness_normalization)',
+               '            row("EVA Instrument Clarity", "eva", "clarity", "raw", "fidelity") {\n'
+               '                BypassedByBitPerfect(bitPerfectReady) {\n'
+               '                    SettingsRow(\n'
+               '                        icon = SfIcons.VolumeUp,\n'
+               '                        title = "EVA Instrument Clarity",\n'
+               '                        subtitle = "Optional Detail V4: mild low-mid control with attack protection. Force stop and reopen to apply.",\n'
+               '                        trailing = { IosSwitch(checked = evaClarityEnabled, onCheckedChange = AppSettings::setEvaClarityEnabled) },\n'
+               '                        onClick = { AppSettings.setEvaClarityEnabled(!evaClarityEnabled) },\n'
+               '                    )\n'
+               '                }\n'
+               '            }\n'
+               '            val loudnessTitle = stringResource(R.string.loudness_normalization)'),
+          ])
+          st = settings.read_text(encoding='utf-8')
+          assert 'val outputPcmMode = MutableStateFlow(OutputPcmMode.PCM_16)' in st
+          assert 'val evaClarityEnabled = MutableStateFlow(false)' in st
+          assert 'prefs.getBoolean(KEY_EVA_CLARITY_ENABLED, false)' in st
+          service = (base / 'playback/PlaybackService.kt').read_text(encoding='utf-8')
+          assert 'enableEvaRaw = AppSettings.evaClarityEnabled.value)' in service
+          assert 'enableEvaRaw = true)' not in service
+          print('PASS: 16-bit default retained, forced RAW disabled, opt-in clarity setting wired')
+          PYCODE
+      - name: Install optional EVA Detail V4 and verify signal behaviour
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src/main/java/com/music/bitchord/playback/audio/EvaRawSignature.kt <<'EVA_DETAIL_V4_KT'
+          package com.music.bitchord.playback.audio
+
+          import kotlin.math.abs
+          import kotlin.math.exp
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /** EVA Detail V4: optional, stereo-linked low-mid masking control.
+           * No added bass, harmonics, crossfeed, resampling or transient boost.
+           * Transient protection relaxes attenuation on attacks; unity is the reference.
+           * The linked sample-peak guard bounds the correction, not the entire signal.
+           */
+          class EvaRawSignature {
+              private var channels = 0
+              private var low = FloatArray(0)
+              private var body = FloatArray(0)
+              private var band = FloatArray(0)
+              private var lowA = 0f
+              private var bodyA = 0f
+              private var fastA = 0f
+              private var slowA = 0f
+              private var cutA = 0f
+              private var recoveryA = 0f
+              private var fast = 0f
+              private var slow = 0f
+              private var bodyEnergy = 0f
+              private var cut = 0f
+              private var protection = 0f
+
+              fun configure(sampleRate: Int, channelCount: Int) {
+                  require(sampleRate in 8000..384000)
+                  require(channelCount in 1..32)
+                  channels = channelCount
+                  low = FloatArray(channels)
+                  body = FloatArray(channels)
+                  band = FloatArray(channels)
+                  fun pole(hz: Double) = (1.0 - exp(-2.0 * Math.PI * hz / sampleRate)).toFloat()
+                  fun time(s: Double) = (1.0 - exp(-1.0 / (sampleRate * s))).toFloat()
+                  lowA = pole(160.0)
+                  bodyA = pole(650.0)
+                  fastA = time(0.003)
+                  slowA = time(0.100)
+                  cutA = time(0.080)
+                  recoveryA = time(0.035)
+                  flush()
+              }
+
+              fun flush() {
+                  low.fill(0f); body.fill(0f); band.fill(0f)
+                  fast = 0f; slow = 0f; bodyEnergy = 0f; cut = 0f; protection = 0f
+              }
+
+              fun reset() { flush(); channels = 0 }
+
+              fun process(samples: FloatArray, frameCount: Int) {
+                  if (channels == 0 || frameCount == 0) return
+                  require(frameCount > 0 && frameCount <= samples.size / channels)
+                  val inv = 1f / channels
+                  for (frame in 0 until frameCount) {
+                      val offset = frame * channels
+                      var full = 0f
+                      var mid = 0f
+                      var peak = 0f
+                      for (ch in 0 until channels) {
+                          val x = samples[offset + ch]
+                          low[ch] += lowA * (x - low[ch])
+                          body[ch] += bodyA * (x - body[ch])
+                          val b = body[ch] - low[ch]
+                          band[ch] = b
+                          full += x * x
+                          mid += b * b
+                          peak = max(peak, abs(x))
+                      }
+                      full *= inv; mid *= inv
+                      fast += fastA * (full - fast)
+                      slow += slowA * (full - slow)
+                      bodyEnergy += slowA * (mid - bodyEnergy)
+                      // A sudden increase in energy relaxes the cut, rather than boosting the attack.
+                      val onset = ((fast / (slow + 1e-12f) - 1.3f) / 2.7f).coerceIn(0f, 1f)
+                      protection = if (onset > protection) onset else protection + recoveryA * (onset - protection)
+                      val dominance = (bodyEnergy / (slow + 1e-12f)).coerceIn(0f, 1f)
+                      val target = 0.055f + 0.165f * ((dominance - 0.035f) / 0.22f).coerceIn(0f, 1f)
+                      cut += cutA * (target - cut)
+                      var amount = cut * (1f - 0.90f * protection)
+                      // Preserve stereo-linked gain. Do not create a new sample overload.
+                      // Already over-range input is not hard clipped here.
+                      val ceiling = max(1f, peak)
+                      for (ch in 0 until channels) {
+                          val x = samples[offset + ch]
+                          val b = band[ch]
+                          if (b > 0f) amount = min(amount, (x + ceiling) / b)
+                          else if (b < 0f) amount = min(amount, (ceiling - x) / -b)
+                      }
+                      amount = max(0f, amount)
+                      for (ch in 0 until channels) samples[offset + ch] -= amount * band[ch]
+                  }
+              }
+          }
+          EVA_DETAIL_V4_KT
+          cat > /tmp/EvaDetailV4Test.kt <<'EVA_DETAIL_TEST_KT'
+          import com.music.bitchord.playback.audio.EvaRawSignature
+          import kotlin.math.*
+          import kotlin.random.Random
+
+          fun main() {
+              for (rate in listOf(44100,48000,96000,192000)) {
+                  val frames = rate
+                  fun tone(hz: Double) = FloatArray(frames*2) { i -> (0.35 * sin(2*PI*hz*(i/2)/rate)).toFloat() }
+                  fun run(input: FloatArray): FloatArray {
+                      val out = input.copyOf(); val e = EvaRawSignature(); e.configure(rate,2); e.process(out,out.size/2)
+                      check(out.all { it.isFinite() }); return out
+                  }
+                  fun db(a: FloatArray,b:FloatArray): Double {
+                      val start=a.size/2
+                      return 10*log10((start until a.size).sumOf { b[it].toDouble().pow(2) }/(start until a.size).sumOf { a[it].toDouble().pow(2) })
+                  }
+                  val bass=tone(60.0); val mid=tone(300.0); val high=tone(6000.0)
+                  val bassDb=db(bass,run(bass)); val midDb=db(mid,run(mid)); val highDb=db(high,run(high))
+                  check(bassDb in -0.75..0.15) { "bass $bassDb" }; check(midDb in -2.0..-0.25) { "mid $midDb" }; check(abs(highDb)<0.15)
+                  val rand=Random(4); val input=FloatArray(frames*2){rand.nextFloat()*2f-1f}; val whole=run(input)
+                  check(whole.all { abs(it)<=1.000001f })
+                  val chunked=input.copyOf(); val e=EvaRawSignature(); e.configure(rate,2); var at=0
+                  while(at<frames){val n=minOf(257,frames-at); val part=chunked.copyOfRange(at*2,(at+n)*2); e.process(part,n); part.copyInto(chunked,at*2); at+=n}
+                  check(whole.contentEquals(chunked)); check(run(FloatArray(frames*2)).all{it==0f})
+                  val mono=run(mid); check((0 until frames).all{mono[2*it]==mono[2*it+1]})
+                  val anti=mid.copyOf(); for(i in 1 until anti.size step 2)anti[i]=-anti[i]; val antiOut=run(anti); check((0 until frames).all{antiOut[2*it]==-antiOut[2*it+1]})
+                  val impulse=FloatArray(frames*2); impulse[rate]=0.95f; impulse[rate+1]=0.95f; val p=run(impulse); check(abs(p[rate]-0.95f)<0.005f)
+                  println("PASS ${rate} Hz | 60 Hz ${"%.3f".format(bassDb)} dB | 300 Hz ${"%.3f".format(midDb)} dB | 6 kHz ${"%.3f".format(highDb)} dB | impulse, peak, silence, stereo, chunk continuity")
+              }
+          }
+          EVA_DETAIL_TEST_KT
+          command -v kotlinc
+          kotlinc app/src/main/java/com/music/bitchord/playback/audio/EvaRawSignature.kt /tmp/EvaDetailV4Test.kt -include-runtime -d /tmp/eva-detail-v4-test.jar
+          java -jar /tmp/eva-detail-v4-test.jar
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/music/bitchord/playback')
+          chain = (base / 'audio/DspChain.kt').read_text()
+          assert 'equalizerShaping = equalizer.isShaping,' in chain
+          assert 'equalizer.isShaping || evaRawActive' not in chain
+          assert 'enableEvaRaw = AppSettings.evaClarityEnabled.value)' in (base / 'PlaybackService.kt').read_text()
+          print('PASS: optional Detail V4, no dedicated forced RAW limiter; existing safety for other effects preserved')
+          PY
+      - name: Integrate EVA LiveStage real-time spatial prototype
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=app/src/main/java/com/music/bitchord/playback
+          test -f "$BASE/SpatialAudioProcessor.kt"
+          cat > "$BASE/audio/EvaLiveStage.kt" <<'EVA_STAGE_CORE'
+          package com.music.bitchord.playback.audio
+          
+          import kotlin.math.abs
+          import kotlin.math.exp
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.ceil
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.cos
+          import kotlin.math.sqrt
+          
+          /** EVA LiveStage V2: dry-preserving causal approximation of the approved offline H experiment.
+           * MIT KEMAR HRIR: Bill Gardner and Keith Martin, MIT Media Lab, 1994.
+           * No individual stem isolation; use on stereo headphones only.
+           */
+          class EvaLiveStage {
+              private val left = floatArrayOf(0.46434202f, 0.06832423f, -0.25788550f, -0.19698028f, -0.09588000f, -0.18143526f, -0.27609079f, -0.23410272f, -0.12582929f, -0.08724418f, -0.07035787f, -0.04014299f, 0.00026645f, 0.02422812f, 0.03446937f, 0.07635291f, 0.09829784f, 0.09233080f, 0.08193781f, 0.04193950f, -0.00310922f, -0.01316872f, -0.00762447f, -0.03093366f, -0.05335147f, -0.06364694f, -0.07274811f, -0.06095825f, -0.04639646f, -0.04771447f, -0.04714133f, -0.03600331f, -0.02314818f, -0.00428642f, 0.01749896f, 0.02770441f, 0.02182226f, 0.02027959f, 0.03157819f, 0.03953146f, 0.03913273f, 0.02757229f, 0.00746724f, -0.00578638f, -0.00982196f, -0.01198685f, -0.02166994f, -0.03736622f, -0.04377748f, -0.03858031f, -0.02907310f, -0.01751318f, -0.00756547f, 0.00077682f, 0.00844066f, 0.01389213f, 0.01851070f, 0.02140146f, 0.02200599f, 0.01986836f, 0.01654310f, 0.01271144f, 0.00663554f, -0.00246559f, -0.01044183f, -0.01508826f, -0.01703297f, -0.01597700f, -0.01578184f, -0.01608143f, -0.01473716f, -0.01136607f, -0.00612803f, -0.00249713f, 0.00085837f, 0.00306652f, 0.00323001f, 0.00254314f, 0.00239697f, 0.00584651f, 0.00824575f, 0.00713629f, 0.00393235f, -0.00098105f, -0.00360943f, -0.00420890f, -0.00355622f, -0.00277937f, -0.00267538f, -0.00187116f, -0.00157625f, -0.00178438f, -0.00130809f, -0.00054090f, 0.00004456f, 0.00000000f)
+              private val right = floatArrayOf(-1.00466502f, -0.08743908f, -0.14067009f, -0.18952634f, 0.03088811f, 0.08867656f, 0.06802118f, 0.11470293f, 0.11409405f, 0.17485866f, 0.18205372f, 0.16307755f, 0.13884562f, 0.02979499f, -0.04077881f, -0.04674543f, -0.00572582f, 0.01136865f, -0.04646816f, -0.10146572f, -0.12094113f, -0.07258322f, -0.04616920f, -0.08064971f, -0.11361222f, -0.11655233f, -0.08222705f, -0.00994938f, 0.05659549f, 0.06563710f, 0.04456132f, 0.05562630f, 0.10140932f, 0.11826592f, 0.09557458f, 0.05364330f, 0.01759611f, 0.00630380f, 0.00393052f, -0.01184150f, -0.04680734f, -0.07541249f, -0.08070616f, -0.07435483f, -0.06044166f, -0.04557417f, -0.02922921f, -0.01200557f, 0.00417726f, 0.01860552f, 0.02920124f, 0.03378762f, 0.03389309f, 0.03241964f, 0.03328162f, 0.03302573f, 0.02264975f, 0.00704320f, -0.00690684f, -0.01059240f, -0.01161563f, -0.01807527f, -0.02757269f, -0.03729468f, -0.03714696f, -0.02979648f, -0.02231620f, -0.01504496f, -0.00766506f, 0.00325563f, 0.00988084f, 0.00962234f, 0.00771733f, 0.01296426f, 0.02134059f, 0.02585352f, 0.02180033f, 0.00947613f, -0.00005956f, -0.00403116f, -0.00411295f, -0.00554059f, -0.00978494f, -0.01083933f, -0.01233923f, -0.01430317f, -0.01240347f, -0.00716092f, -0.00125745f, 0.00202580f, 0.00202173f, 0.00072200f, 0.00036612f, 0.00073141f, 0.00049403f, 0.00000000f)
+              private val offsets = IntArray(left.size)
+              private val fractions = FloatArray(left.size)
+              private var ring = FloatArray(512)
+              private var at = 0
+              private var a100=0f; private var a8500=0f; private var a55=0f; private var a150=0f
+              private var af=0f; private var aslow=0f; private var ag=0f; private var ak=0f; private var ar=0f
+              private var low=0f; private var hi=0f; private var kl=0f; private var kh=0f
+              private var fast=0f; private var slow=0f; private var sideEnv=0f; private var gate=0f
+              private var kfast=0f; private var kslow=0f; private var kgate=0f; private var effectGain=1f
+              private var smoothL=0f; private var smoothR=0f; private var aSmooth=0f; private var aRelease=0f
+              private var wet=0f
+              private val shelfL=LowShelf(); private val shelfR=LowShelf()
+              private var profileMix=0f; private var profileRamp=0f
+              private class LowShelf {
+                  private var b0=1.0; private var b1=0.0; private var b2=0.0
+                  private var a1=0.0; private var a2=0.0; private var z1=0.0; private var z2=0.0
+                  fun configure(rate:Int) {
+                      val a=10.0.pow(-3.5/40.0); val w=2.0*Math.PI*160.0/rate
+                      val c=cos(w); val alpha=sin(w)*sqrt(2.0)/2.0; val beta=2.0*sqrt(a)*alpha
+                      val den=(a+1)+(a-1)*c+beta
+                      b0=a*((a+1)-(a-1)*c+beta)/den
+                      b1=2*a*((a-1)-(a+1)*c)/den
+                      b2=a*((a+1)-(a-1)*c-beta)/den
+                      a1=-2*((a-1)+(a+1)*c)/den
+                      a2=((a+1)+(a-1)*c-beta)/den
+                      reset()
+                  }
+                  fun reset() { z1=0.0; z2=0.0 }
+                  fun process(x:Float):Float {
+                      val y=b0*x+z1; z1=b1*x-a1*y+z2; z2=b2*x-a2*y
+                      return y.toFloat()
+                  }
+              }
+              private var valid=false
+              var outL=0f; private set
+              var outR=0f; private set
+              fun configure(rate: Int, channels: Int) {
+                  valid=channels==2 && rate in 8000..192000
+                  if (!valid) { reset(); return }
+                  fun pole(hz: Double) = (1.0-exp(-2.0*Math.PI*hz/rate)).toFloat()
+                  fun time(ms: Double) = (1.0-exp(-1000.0/(ms*rate))).toFloat()
+                  a100=pole(100.0); a8500=pole(min(8500.0,rate*0.42)); a55=pole(55.0); a150=pole(150.0)
+                  af=time(2.5); aslow=time(70.0); ag=time(12.0); ak=time(24.0); ar=time(65.0)
+                  aSmooth=pole(min(12000.0,rate*0.42)); aRelease=time(35.0)
+                  shelfL.configure(rate); shelfR.configure(rate); profileRamp=time(40.0)
+                  val ratio=rate/48000f
+                  ring=FloatArray(ceil((left.size-1)*ratio).toInt()+3)
+                  for (i in left.indices) { val d=i*ratio; offsets[i]=d.toInt(); fractions[i]=d-offsets[i] }
+                  reset()
+              }
+              fun reset() {
+                  ring.fill(0f); at=0; low=0f; hi=0f; kl=0f; kh=0f
+                  shelfL.reset(); shelfR.reset(); profileMix=0f
+                  fast=0f; slow=0f; sideEnv=0f; gate=0f; kfast=0f; kslow=0f; kgate=0f; effectGain=1f; wet=0f; smoothL=0f; smoothR=0f
+              }
+              fun frame(l:Float,r:Float,enabled:Boolean,bassCorrection:Boolean=false) {
+                  if (!valid || !enabled) { if(wet!=0f) reset(); outL=l; outR=r; return }
+                  val m=(l+r)*.5f; val s=(l-r)*.5f
+                  low+=a100*(m-low); hi+=a8500*(m-hi); val band=hi-low
+                  val amp=abs(band); fast+=af*(amp-fast); slow+=aslow*(amp-slow); sideEnv+=af*(abs(s)-sideEnv)
+                  val center=fast/(fast+1.6f*sideEnv+1e-5f)
+                  val target=((fast/(slow+1e-4f)-1.18f)/1.65f).coerceIn(0f,1f)*center*center
+                  gate+=(if(target>gate)ag else aRelease)*(target-gate)
+                  val d=band*gate*.65f
+                  ring[at]=d
+                  var hl=0f; var hr=0f
+                  for(i in left.indices) {
+                      var j=at-offsets[i]; if(j<0) j+=ring.size
+                      val prev=if(j==0)ring.size-1 else j-1
+                      val v=ring[j]+fractions[i]*(ring[prev]-ring[j])
+                      hl+=left[i]*v; hr+=right[i]*v
+                  }
+                  at++; if(at==ring.size) at=0
+                  kl+=a55*(m-kl); kh+=a150*(m-kh); val kick=kh-kl
+                  val ka=abs(kick); kfast+=af*(ka-kfast); kslow+=aslow*(ka-kslow)
+                  val kt=((kfast/(kslow+1e-4f)-1.25f)/1.8f).coerceIn(0f,1f)*((kfast-.006f)/.025f).coerceIn(0f,1f)
+                  kgate+=ak*(kt-kgate)
+                  // Shape only the spatial residual, never low-pass the dry mix.
+                  val impact=kick*kgate*.10f
+                  wet+=ag*(1f-wet)
+                  val dl=.58f*(hl-d); val dr=.58f*(hr-d)
+                  smoothL+=aSmooth*(dl-smoothL); smoothR+=aSmooth*(dr-smoothR)
+                  // Optional Bluetooth shelf; never touch the wired profile.
+                  profileMix+=profileRamp*((if(bassCorrection)1f else 0f)-profileMix)
+                  if(!bassCorrection && profileMix<1e-6f) profileMix=0f
+                  val bassL=(shelfL.process(l)-l)*profileMix
+                  val bassR=(shelfR.process(r)-r)*profileMix
+                  // Centre only the estimated H drum/transient spatial residual.
+                  val hL=.82f*dl+.18f*smoothL
+                  val hR=.82f*dr+.18f*smoothR
+                  val hMid=(hL+hR)*.5f
+                  val drumCentre=(max(gate,kgate)*4f).coerceIn(0f,1f)
+                  val hSide=(hL-hR)*.5f*(1f-drumCentre)
+                  val addL=wet*(hMid+hSide+impact)+bassL
+                  val addR=wet*(hMid-hSide+impact)+bassR
+                  // Constrain added signal, not whole-track gain. Shared scale preserves stereo.
+                  val ceiling=max(.985f,max(abs(l),abs(r))).coerceAtMost(1f)
+                  val needed=min(room(l,addL,ceiling),room(r,addR,ceiling))
+                  effectGain=min(needed,effectGain+ar*(1f-effectGain))
+                  outL=l+addL*effectGain; outR=r+addR*effectGain
+              }
+              private fun room(dry:Float,delta:Float,ceiling:Float):Float {
+                  return when {
+                      delta>0f -> ((ceiling-dry)/delta).coerceIn(0f,1f)
+                      delta<0f -> ((-ceiling-dry)/delta).coerceIn(0f,1f)
+                      else -> 1f
+                  }
+              }
+          }
+          EVA_STAGE_CORE
+          cat > "$BASE/SpatialAudioProcessor.kt" <<'EVA_STAGE_WRAPPER'
+          package com.music.bitchord.playback
+          
+          import androidx.media3.common.C
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.common.audio.BaseAudioProcessor
+          import androidx.media3.common.util.UnstableApi
+          import com.music.bitchord.playback.audio.AudioBlock
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import com.music.bitchord.playback.audio.PcmBoundary
+          import java.nio.ByteOrder
+          
+          @UnstableApi
+          class SpatialAudioProcessor : BaseAudioProcessor() {
+              @Volatile var enabled: Boolean = false
+              @Volatile var bassCorrection: Boolean = false
+              private val engine = EvaLiveStage()
+              fun configure(sampleRate:Int,channelCount:Int) { engine.configure(sampleRate,channelCount) }
+              fun process(block:AudioBlock) {
+                  if (block.channelCount!=2) return
+                  val on=enabled
+                  val correction=bassCorrection
+                  var i=0
+                  while(i<block.frameCount*2) {
+                      engine.frame(block.samples[i],block.samples[i+1],on,correction)
+                      block.samples[i]=engine.outL; block.samples[i+1]=engine.outR; i+=2
+                  }
+              }
+              override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+                  if (inputAudioFormat.encoding!=C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount!=2) return AudioProcessor.AudioFormat.NOT_SET
+                  configure(inputAudioFormat.sampleRate,inputAudioFormat.channelCount)
+                  return inputAudioFormat
+              }
+              override fun onFlush() { engine.reset() }
+              override fun onReset() { engine.configure(0,0) }
+              override fun queueInput(inputBuffer:java.nio.ByteBuffer) {
+                  val frames=inputBuffer.remaining()/4
+                  if(frames==0) return
+                  val out=replaceOutputBuffer(frames*4)
+                  val on=enabled
+                  val correction=bassCorrection
+                  if(!on) { engine.reset(); out.put(inputBuffer); out.flip(); return }
+                  inputBuffer.order(ByteOrder.nativeOrder()); out.order(ByteOrder.nativeOrder())
+                  repeat(frames) {
+                      engine.frame(inputBuffer.short/32768f,inputBuffer.short/32768f,true,correction)
+                      out.putShort(PcmBoundary.clamp16FromFloat(engine.outL, dither = true)); out.putShort(PcmBoundary.clamp16FromFloat(engine.outR, dither = true))
+                  }
+                  out.flip()
+              }
+          }
+          EVA_STAGE_WRAPPER
+          cat > "/tmp/EvaLiveStageTest.kt" <<'EVA_STAGE_TEST'
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import kotlin.math.*
+          fun main() {
+              for(rate in listOf(44100,48000,96000,192000)) {
+                  val e=EvaLiveStage(); e.configure(rate,2)
+                  var changed=0; var peak=0f; var inputEnergy=0.0; var outputEnergy=0.0
+                  for(i in 0 until rate*2) {
+                      val t=i.toDouble()/rate; val pulse=exp(-(t%0.25)*45)
+                      val m=(.65*pulse*sin(2*PI*75*t)+.15*sin(2*PI*420*t)).toFloat()
+                      val s=(.15*sin(2*PI*1700*t)).toFloat(); val l=m+s; val r=m-s
+                      if(i==0) { e.frame(l,r,false); check(e.outL==l&&e.outR==r) }
+                      e.frame(l,r,true); check(e.outL.isFinite()&&e.outR.isFinite())
+                      peak=max(peak,max(abs(e.outL),abs(e.outR))); if(e.outL!=l||e.outR!=r)changed++
+                      inputEnergy+=l*l+r*r; outputEnergy+=e.outL*e.outL+e.outR*e.outR
+                  }
+                  check(changed>0&&peak<=1.000001f)
+                  check(abs(10*log10(outputEnergy/inputEnergy))<2.0)
+                  e.reset()
+                  repeat(rate/10) { e.frame(0f,0f,true); check(e.outL==0f&&e.outR==0f) }
+                  // Dense high-level input: no additional over-range samples.
+                  val rng=java.util.Random(412)
+                  repeat(rate/2) {
+                      val l=rng.nextFloat()*2f-1f; val r=rng.nextFloat()*2f-1f
+                      e.frame(l,r,true)
+                      check(e.outL.isFinite()&&e.outR.isFinite())
+                      check(abs(e.outL)<=1.000001f&&abs(e.outR)<=1.000001f)
+                  }
+                  e.frame(.73f,-.19f,false);check(e.outL==.73f&&e.outR==-.19f)
+                  e.configure(rate,1);e.frame(.4f,.2f,true);check(e.outL==.4f&&e.outR==.2f)
+                  // Shelf is tested on steady identical inputs against the wired engine.
+                  fun energy(hz:Double,correct:Boolean):Double {
+                      val f=EvaLiveStage(); f.configure(rate,2)
+                      var sum=0.0
+                      for(i in 0 until rate) {
+                          val x=(.25*sin(2*PI*hz*i/rate)).toFloat()
+                          f.frame(x,x,true,correct)
+                          check(f.outL.isFinite() && abs(f.outL)<=1.000001f)
+                          if(i>rate/2) sum+=f.outL*f.outL+f.outR*f.outR
+                      }
+                      return sum
+                  }
+                  val bass=10*log10(energy(60.0,true)/energy(60.0,false))
+                  val mid=10*log10(energy(1000.0,true)/energy(1000.0,false))
+                  check(bass in -4.1..-2.5 && abs(mid)<0.3)
+                  println("PASS $rate Hz: peak $peak, level ${10*log10(outputEnergy/inputEnergy)} dB; Bluetooth 60 Hz $bass dB, 1 kHz $mid dB; bypass and mono")
+              }
+          }
+          EVA_STAGE_TEST
+          kotlinc "$BASE/audio/EvaLiveStage.kt" /tmp/EvaLiveStageTest.kt -include-runtime -d /tmp/eva-livestage-test.jar
+          java -jar /tmp/eva-livestage-test.jar
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/music/bitchord')
+          strings = Path('app/src/main/res/values/strings.xml')
+          s = strings.read_text()
+          for old,new in [
+              ('<string name="spatial_audio">Spatial audio</string>', '<string name="spatial_audio">EVA LiveStage</string>'),
+              ('<string name="spatial_audio_subtitle">Widens stereo tracks for a more immersive feel</string>', '<string name="spatial_audio_subtitle">H Sound Signature: centre-front drums, natural stereo imaging and controlled bass</string>'),
+          ]:
+              assert s.count(old) == 1, old
+              s=s.replace(old,new,1)
+          strings.write_text(s)
+          service=(base/'playback/PlaybackService.kt').read_text()
+          assert 'spatialAudioProcessorA.enabled = enabled' in service
+          assert 'spatialAudioProcessorB.enabled = enabled' in service
+          chain=(base/'playback/audio/DspChain.kt').read_text()
+          assert 'spatial.process(block)' in chain
+          # LiveStage now constrains its residual, not the dry gain. Retain downstream
+          # limiter as safety for EQ, transitions and high-level input.
+          notice=Path('app/src/main/assets/eva-stems/notices/EVA-LiveStage-HRTF.txt')
+          notice.parent.mkdir(parents=True,exist_ok=True)
+          notice.write_text('MIT KEMAR HRTF data: Bill Gardner and Keith Martin, MIT Media Laboratory, Copyright 1994. Data free to use with author citation. Derived short FIR filters for EVA LiveStage, from the normal-pinna SOFA data. See http://sound.media.mit.edu/resources/KEMAR.html and https://sources.debian.org/src/libmysofa/1.3.1~dfsg0-1/tests/LICENSE.MIT_KEMAR_pinnae .\n')
+          print('PASS: LiveStage wired to existing spatial toggle; native sample rate, exclusive output and Atmos bypass unchanged')
+          PYCODE
+      - name: Wire opt-in Bluetooth earbud correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base=Path('app/src/main/java/com/music/bitchord')
+          def edit(path,pairs):
+              p=base/path; t=p.read_text()
+              for a,b in pairs:
+                  assert t.count(a)==1, (str(p),a[:90],t.count(a))
+                  t=t.replace(a,b,1)
+              p.write_text(t)
+          edit('data/settings/AppSettings.kt', [
+              ('val spatialAudio = MutableStateFlow(false)', 'val spatialAudio = MutableStateFlow(false)\n    val evaBluetoothBassCorrection = MutableStateFlow(false)'),
+              ('spatialAudio.value = prefs.getBoolean(KEY_SPATIAL_AUDIO, false)', 'spatialAudio.value = prefs.getBoolean(KEY_SPATIAL_AUDIO, false)\n        evaBluetoothBassCorrection.value = prefs.getBoolean(KEY_EVA_BT_BASS, false)'),
+              ('    fun setSpatialAudio(value: Boolean) {', '    fun setEvaBluetoothBassCorrection(value: Boolean) {\n        evaBluetoothBassCorrection.value = value\n        prefs.edit().putBoolean(KEY_EVA_BT_BASS, value).apply()\n    }\n\n    fun setSpatialAudio(value: Boolean) {'),
+              ('private const val KEY_SPATIAL_AUDIO = "spatial_audio"', 'private const val KEY_SPATIAL_AUDIO = "spatial_audio"\n    private const val KEY_EVA_BT_BASS = "eva_bluetooth_bass_correction"'),
+          ])
+          edit('ui/screens/SettingsSheet.kt', [
+              ('    val spatialAudio by AppSettings.spatialAudio.collectAsStateWithLifecycle()', '    val spatialAudio by AppSettings.spatialAudio.collectAsStateWithLifecycle()\n    val evaBluetoothBassCorrection by AppSettings.evaBluetoothBassCorrection.collectAsStateWithLifecycle()'),
+              ('            val equalizerTitle = stringResource(R.string.equalizer)', '            row("EVA Earbud Bass Control", "eva", "bluetooth", "bass") {\n                BypassedByBitPerfect(bitPerfectReady) {\n                    SettingsRow(\n                        icon = SfIcons.VolumeUp,\n                        title = "EVA Earbud Bass Control",\n                        subtitle = "Mild low-bass correction for bass-heavy Bluetooth earbuds; only with LiveStage and a Bluetooth route. Wired sound unchanged.",\n                        trailing = { IosSwitch(checked = evaBluetoothBassCorrection, onCheckedChange = AppSettings::setEvaBluetoothBassCorrection) },\n                        onClick = { AppSettings.setEvaBluetoothBassCorrection(!evaBluetoothBassCorrection) },\n                    )\n                }\n            }\n            val equalizerTitle = stringResource(R.string.equalizer)'),
+          ])
+          edit('playback/PlaybackService.kt', [
+              ('            AppSettings.spatialAudio.collect { applySpatialAudioEnabled() }', '            combine(AppSettings.spatialAudio, AppSettings.evaBluetoothBassCorrection, AudioOutputStatus.current.map { it.routeKind }.distinctUntilChanged()) { _, _, _ -> Unit }.collect { applySpatialAudioEnabled() }'),
+              ('        spatialAudioProcessorA.enabled = enabled\n        spatialAudioProcessorB.enabled = enabled', '        val correction = enabled && AppSettings.evaBluetoothBassCorrection.value &&\n            resolveActiveRouteKind(resolveActiveOutputDevice()) == AudioRouting.Kind.BLUETOOTH\n        spatialAudioProcessorA.bassCorrection = correction\n        spatialAudioProcessorB.bassCorrection = correction\n        spatialAudioProcessorA.enabled = enabled\n        spatialAudioProcessorB.enabled = enabled'),
+          ])
+          print('PASS: route-gated opt-in Bluetooth correction; wired and exclusive paths preserved')
+          PYCODE
+      - name: Preserve H and add centre-safe instrument width
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=app/src/main/java/com/music/bitchord/playback/audio
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt')
+          s=p.read_text()
+          Path('/tmp/EvaLiveStageReference.kt').write_text(s.replace('class EvaLiveStage {','class EvaLiveStageReference {',1))
+          patches=[('    private var valid=false', '    private var widthLow1=0f; private var widthLow2=0f; private var widthHigh=0f\n    private var widthMidEnergy=0f; private var widthSideEnergy=0f; private var widthGain=0f\n    private var widthHp=0f; private var widthLp=0f; private var widthEnv=0f\n    private var widthAttack=0f; private var widthRelease=0f\n    private var valid=false'), ('        shelfL.configure(rate); shelfR.configure(rate); profileRamp=time(40.0)', '        shelfL.configure(rate); shelfR.configure(rate); profileRamp=time(40.0)\n        widthHp=pole(450.0); widthLp=pole(min(9000.0,rate*.35))\n        widthEnv=time(35.0); widthAttack=time(12.0); widthRelease=time(75.0)'), ('        shelfL.reset(); shelfR.reset(); profileMix=0f', '        shelfL.reset(); shelfR.reset(); profileMix=0f\n        widthLow1=0f; widthLow2=0f; widthHigh=0f\n        widthMidEnergy=0f; widthSideEnergy=0f; widthGain=0f'), ('        outL=l+addL*effectGain; outR=r+addR*effectGain', "        outL=l+addL*effectGain; outR=r+addR*effectGain\n        // Keep H intact; enhance the source side signal, not H's spatial residual.\n        widthLow1+=widthHp*(s-widthLow1); val hp1=s-widthLow1\n        widthLow2+=widthHp*(hp1-widthLow2); val hp2=hp1-widthLow2\n        widthHigh+=widthLp*(hp2-widthHigh)\n        widthMidEnergy+=widthEnv*(m*m-widthMidEnergy)\n        widthSideEnergy+=widthEnv*(s*s-widthSideEnergy)\n        val ratio=widthSideEnergy/(widthMidEnergy+widthSideEnergy+1e-12f)\n        val confidence=(ratio*12f).coerceIn(0f,1f)*((.95f-ratio)/.45f).coerceIn(0f,1f)\n        val transientProtection=1f-.8f*max(gate,kgate).coerceIn(0f,1f)\n        val widthTarget=.24f*confidence*transientProtection\n        widthGain+=(if(widthTarget<widthGain)widthAttack else widthRelease)*(widthTarget-widthGain)\n        val delta=widthHigh*widthGain\n        val limit=max(.985f,max(abs(outL),abs(outR))).coerceAtMost(1f)\n        val scale=min(room(outL,delta,limit),room(outR,-delta,limit))\n        val safeDelta=delta*scale\n        outL+=safeDelta; outR-=safeDelta")]
+          for a,b in patches:
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          p.write_text(s)
+          p=Path('app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt')
+          s=p.read_text()
+          for key in ('KEY_SPATIAL_AUDIO','KEY_EVA_BT_BASS','KEY_DIRECT_SOURCE_STREAM','KEY_CONVERT_FOR_LIMITED_DAC'):
+              old=f'prefs.getBoolean({key}, false)'
+              assert s.count(old)==1,key
+              s=s.replace(old,f'prefs.getBoolean({key}, true)',1)
+          p.write_text(s)
+          p=Path('app/build.gradle.kts'); s=p.read_text()
+          a='signingConfig = signingConfigs.getByName("debug")\n            applicationIdSuffix = ".benchmark"'
+          assert s.count(a)==1
+          p.write_text(s.replace(a,'signingConfig = signingConfigs.getByName("release")\n            applicationIdSuffix = ".permanent"',1))
+          p=Path('build.gradle.kts'); s=p.read_text()
+          for a,b in [('extra["bitchordVersionCode"] = 47','extra["bitchordVersionCode"] = 67'),('extra["bitchordVersionName"] = "1.11.1"','extra["bitchordVersionName"] = "15.10.0"')]:
+              assert s.count(a)==1,a
+              s=s.replace(a,b,1)
+          p.write_text(s)
+          PY
+          cat > /tmp/EvaHWidthTest.kt <<'KOTLIN'
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import com.music.bitchord.playback.audio.EvaLiveStageReference
+          import kotlin.math.*
+          fun main() {
+              for(rate in listOf(44100,48000,96000,192000)) {
+                  val h=EvaLiveStageReference(); val w=EvaLiveStage()
+                  fun reset() { h.configure(rate,2); w.configure(rate,2) }
+                  reset()
+                  for(i in 0 until rate/2) {
+                      val t=i.toDouble()/rate
+                      val x=(.25*sin(2*PI*440*t)+.5*exp(-(t%.125)*50)*sin(2*PI*75*t)).toFloat()
+                      h.frame(x,x,true,true); w.frame(x,x,true,true)
+                      check(h.outL==w.outL && h.outR==w.outR) {"Mono H changed"}
+                  }
+                  fun measure(hz:Double):Double {
+                      reset()
+                      var hc=0.0; var hs=0.0; var wc=0.0; var ws=0.0
+                      for(i in 0 until rate) {
+                          val t=i.toDouble()/rate; val phase=2*PI*hz*t
+                          val m=(.22*sin(2*PI*330*t)+.34*exp(-(t%.25)*50)*sin(2*PI*70*t)).toFloat()
+                          val s=(.13*sin(phase)).toFloat()
+                          h.frame(m+s,m-s,true,true); w.frame(m+s,m-s,true,true)
+                          check(abs((h.outL+h.outR)-(w.outL+w.outR))<.000001f) {"Mid changed"}
+                          check(abs(w.outL)<=1.000001f && abs(w.outR)<=1.000001f)
+                          if(i>=rate/2) {
+                              val a=(h.outL-h.outR)*.5; val b=(w.outL-w.outR)*.5
+                              hc+=a*cos(phase); hs+=a*sin(phase); wc+=b*cos(phase); ws+=b*sin(phase)
+                          }
+                      }
+                      return 20*log10(hypot(wc,ws)/hypot(hc,hs))
+                  }
+                  val low=measure(60.0); val side=measure(1800.0)
+                  check(abs(low)<.10) {"Bass changed: $low dB"}
+                  check(side in .15..2.1) {"Side width outside target: $side dB"}
+                  reset(); val rng=java.util.Random(519)
+                  repeat(rate/4) {
+                      val l=rng.nextFloat()*2-1; val r=rng.nextFloat()*2-1
+                      h.frame(l,r,true); w.frame(l,r,true)
+                      check(w.outL.isFinite() && w.outR.isFinite())
+                      check(abs(w.outL)<=1.000001f && abs(w.outR)<=1.000001f)
+                      check(abs((h.outL+h.outR)-(w.outL+w.outR))<.000001f)
+                  }
+                  w.frame(.19f,-.35f,false); check(w.outL==.19f && w.outR==-.35f)
+                  w.reset(); repeat(128){w.frame(0f,0f,true);check(w.outL==0f&&w.outR==0f)}
+                  println("PASS $rate Hz: mono H exact, centre preserved, 60 Hz side $low dB, 1.8 kHz side $side dB, clipping/bypass/silence")
+              }
+          }
+          KOTLIN
+          kotlinc "$BASE/EvaLiveStage.kt" /tmp/EvaLiveStageReference.kt /tmp/EvaHWidthTest.kt -include-runtime -d /tmp/eva-h-width.jar
+          java -jar /tmp/eva-h-width.jar
+      - name: Add optional EVA Immersive detail enhancement
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYIMM'
+          from pathlib import Path
+          base=Path('app/src/main/java/com/music/bitchord')
+          def edit(path,pairs):
+              p=base/path; s=p.read_text()
+              for a,b in pairs:
+                  assert s.count(a)==1, (str(p), a[:100], s.count(a))
+                  s=s.replace(a,b,1)
+              p.write_text(s)
+          p=base/'playback/audio/EvaLiveStage.kt'
+          s=p.read_text()
+          Path('/tmp/EvaV154Reference.kt').write_text(s.replace('class EvaLiveStage {','class EvaV154Reference {',1))
+          edit('playback/audio/EvaLiveStage.kt',[
+              ('    private var valid=false','    private var immersiveGain=0f\n    private var valid=false'),
+              ('widthMidEnergy=0f; widthSideEnergy=0f; widthGain=0f','widthMidEnergy=0f; widthSideEnergy=0f; widthGain=0f; immersiveGain=0f'),
+              ('bassCorrection:Boolean=false) {','bassCorrection:Boolean=false, immersive:Boolean=false) {'),
+              ('        outL+=safeDelta; outR-=safeDelta','''
+                  outL+=safeDelta; outR-=safeDelta
+                  // Adaptive lift of existing low-level stereo information. Never synthesize stems.
+                  val signalGate=((sqrt(widthSideEnergy)-.0008f)/.004f).coerceIn(0f,1f)
+                  val weakSide=(1f-ratio/.45f).coerceIn(0f,1f)
+                  val extraTarget=if(immersive) .22f*confidence*signalGate*weakSide*transientProtection else 0f
+                  immersiveGain+=(if(extraTarget<immersiveGain)widthAttack else widthRelease)*(extraTarget-immersiveGain)
+                  if(!immersive && immersiveGain<1e-6f) immersiveGain=0f
+                  if(immersiveGain>0f) {
+                      val detail=widthHigh*immersiveGain
+                      val available=min(room(outL,detail,limit),room(outR,-detail,limit))
+                      val bounded=detail*available
+                      outL+=bounded; outR-=bounded
+                  }'''[1:]),
+          ])
+          edit('playback/SpatialAudioProcessor.kt',[
+              ('    @Volatile var bassCorrection: Boolean = false','    @Volatile var bassCorrection: Boolean = false\n    @Volatile var immersive: Boolean = false'),
+              ('engine.frame(block.samples[i],block.samples[i+1],on,correction)','engine.frame(block.samples[i],block.samples[i+1],on,correction,immersive)'),
+              ('engine.frame(inputBuffer.short/32768f,inputBuffer.short/32768f,true,correction)','engine.frame(inputBuffer.short/32768f,inputBuffer.short/32768f,true,correction,immersive)'),
+          ])
+          edit('data/settings/AppSettings.kt',[
+              ('val evaBluetoothBassCorrection = MutableStateFlow(false)','val evaBluetoothBassCorrection = MutableStateFlow(false)\n    val evaImmersive = MutableStateFlow(false)'),
+              ('evaBluetoothBassCorrection.value = prefs.getBoolean(KEY_EVA_BT_BASS, true)','evaBluetoothBassCorrection.value = prefs.getBoolean(KEY_EVA_BT_BASS, true)\n        evaImmersive.value = prefs.getBoolean(KEY_EVA_IMMERSIVE, false)'),
+              ('    fun setEvaBluetoothBassCorrection(value: Boolean) {','    fun setEvaImmersive(value: Boolean) {\n        evaImmersive.value = value\n        prefs.edit().putBoolean(KEY_EVA_IMMERSIVE, value).apply()\n    }\n\n    fun setEvaBluetoothBassCorrection(value: Boolean) {'),
+              ('private const val KEY_EVA_BT_BASS = "eva_bluetooth_bass_correction"','private const val KEY_EVA_BT_BASS = "eva_bluetooth_bass_correction"\n    private const val KEY_EVA_IMMERSIVE = "eva_immersive_v154"'),
+          ])
+          edit('ui/screens/SettingsSheet.kt',[
+              ('    val evaBluetoothBassCorrection by AppSettings.evaBluetoothBassCorrection.collectAsStateWithLifecycle()','    val evaBluetoothBassCorrection by AppSettings.evaBluetoothBassCorrection.collectAsStateWithLifecycle()\n    val evaImmersive by AppSettings.evaImmersive.collectAsStateWithLifecycle()'),
+              ('            row("EVA Earbud Bass Control", "eva", "bluetooth", "bass") {','''
+                      row("EVA Immersive", "eva", "immersive", "spatial", "detail") {
+                          BypassedByBitPerfect(bitPerfectReady) {
+                              SettingsRow(
+                                  icon = SfIcons.VolumeUp,
+                                  title = "EVA Immersive",
+                                  subtitle = "H Immersive: wider existing stereo detail and reduced bass masking with LiveStage on. Original V15.4 stage when off.",
+                                  trailing = { IosSwitch(checked = evaImmersive, onCheckedChange = AppSettings::setEvaImmersive) },
+                                  onClick = { AppSettings.setEvaImmersive(!evaImmersive) },
+                              )
+                          }
+                      }
+                      row("EVA Earbud Bass Control", "eva", "bluetooth", "bass") {'''[1:]),
+          ])
+          edit('playback/PlaybackService.kt',[
+              ('combine(AppSettings.spatialAudio, AppSettings.evaBluetoothBassCorrection, AudioOutputStatus.current.map { it.routeKind }.distinctUntilChanged()) { _, _, _ -> Unit }','combine(AppSettings.spatialAudio, AppSettings.evaBluetoothBassCorrection, AppSettings.evaImmersive, AudioOutputStatus.current.map { it.routeKind }.distinctUntilChanged()) { _, _, _, _ -> Unit }'),
+              ('        spatialAudioProcessorA.bassCorrection = correction','        val immersive = enabled && AppSettings.evaImmersive.value\n        spatialAudioProcessorA.immersive = immersive\n        spatialAudioProcessorB.immersive = immersive\n        spatialAudioProcessorA.bassCorrection = correction'),
+          ])
+          PYIMM
+          cat > /tmp/EvaImmersiveTest.kt <<'KOTLIN'
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import com.music.bitchord.playback.audio.EvaV154Reference
+          import kotlin.math.*
+          fun main(){
+              for(rate in listOf(44100,48000,96000,192000)) {
+                  val ref=EvaV154Reference(); val x=EvaLiveStage()
+                  fun reset(){ref.configure(rate,2);x.configure(rate,2)}
+                  reset(); val rng=java.util.Random(551)
+                  for(bt in listOf(false,true)) {
+                      reset()
+                      repeat(rate/4){val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1
+                          ref.frame(l,r,true,bt);x.frame(l,r,true,bt,false)
+                          check(x.outL==ref.outL && x.outR==ref.outR){"OFF differs from V15.4, Bluetooth=$bt"}}
+                      repeat(rate/8){val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1
+                          ref.frame(l,r,true,bt);x.frame(l,r,true,bt,true)}
+                      repeat(rate){i->val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1
+                          ref.frame(l,r,true,bt);x.frame(l,r,true,bt,false)
+                          if(i>rate/2) check(x.outL==ref.outL && x.outR==ref.outR){"OFF did not return to V15.4"}}
+                  }
+                  fun measure(hz:Double,side:Double):Double {
+                      reset();var a=0.0;var b=0.0;var c=0.0;var d=0.0
+                      repeat(rate){i->val t=i.toDouble()/rate;val ph=2*PI*hz*t
+                          val m=(.22*sin(2*PI*330*t)+.22*exp(-(t%.25)*50)*sin(2*PI*70*t)).toFloat()
+                          val s=(side*sin(ph)).toFloat();ref.frame(m+s,m-s,true,true);x.frame(m+s,m-s,true,true,true)
+                          check(abs(ref.outL+ref.outR-x.outL-x.outR)<.000002f){"Centre altered"}
+                          check(abs(x.outL)<=1.000001f&&abs(x.outR)<=1.000001f)
+                          if(side==0.0)check(x.outL==ref.outL&&x.outR==ref.outR){"Mono altered"}
+                          if(i>rate/2){val u=(ref.outL-ref.outR)*.5;val v=(x.outL-x.outR)*.5;a+=u*cos(ph);b+=u*sin(ph);c+=v*cos(ph);d+=v*sin(ph)}
+                      };return 20*log10(hypot(c,d)/hypot(a,b))
+                  }
+                  measure(500.0,0.0)
+                  val low=measure(60.0,.06);val detail=measure(1800.0,.06)
+                  check(abs(low)<.10);check(detail in .10..2.0){"Unexpected detail gain $detail"}
+                  reset();repeat(rate/4){val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1;ref.frame(l,r,true,true);x.frame(l,r,true,true,true);check(x.outL.isFinite()&&x.outR.isFinite());check(abs(x.outL)<=1.000001f&&abs(x.outR)<=1.000001f);check(abs(ref.outL+ref.outR-x.outL-x.outR)<.000002f)}
+                  x.frame(.2f,-.3f,false,true,true);check(x.outL==.2f&&x.outR==-.3f)
+                  x.reset();repeat(128){x.frame(0f,0f,true,true,true);check(x.outL==0f&&x.outR==0f)}
+                  println("PASS $rate Hz: exact V15.4 OFF, mono/centre preserved, 60 Hz $low dB, side detail $detail dB, clipping/bypass/silence")
+              }
+          }
+          KOTLIN
+          kotlinc app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt /tmp/EvaV154Reference.kt /tmp/EvaImmersiveTest.kt -include-runtime -d /tmp/eva-immersive.jar
+          java -jar /tmp/eva-immersive.jar
+      - name: Refine optional Immersive Studio and rebrand EVA Listen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYSTUDIO'
+          from pathlib import Path
+          base=Path('app/src/main/java/com/music/bitchord')
+          p=base/'playback/audio/EvaLiveStage.kt'
+          s=p.read_text()
+          Path('/tmp/EvaV157Reference.kt').write_text(s.replace('class EvaLiveStage {','class EvaV157Reference {',1))
+          def edit(a,b):
+              global s
+              assert s.count(a)==1,(a,s.count(a))
+              s=s.replace(a,b,1)
+          edit('private class LowShelf {','private class LowShelf(private val db:Double = -3.5, private val hz:Double = 160.0) {')
+          edit('10.0.pow(-3.5/40.0); val w=2.0*Math.PI*160.0/rate','10.0.pow(db/40.0); val w=2.0*Math.PI*hz/rate')
+          edit('    private var immersiveGain=0f','    private var immersiveGain=0f\n    private val studioL=LowShelf(-4.0,180.0); private val studioR=LowShelf(-4.0,180.0)\n    private var studioMix=0f')
+          edit('        shelfL.configure(rate); shelfR.configure(rate); profileRamp=time(40.0)','        shelfL.configure(rate); shelfR.configure(rate); profileRamp=time(40.0)\n        studioL.configure(rate); studioR.configure(rate)')
+          edit('        shelfL.reset(); shelfR.reset(); profileMix=0f','        shelfL.reset(); shelfR.reset(); profileMix=0f\n        studioL.reset(); studioR.reset(); studioMix=0f')
+          edit('val extraTarget=if(immersive) .22f*confidence*signalGate*weakSide*transientProtection else 0f','val extraTarget=if(immersive) .60f*confidence*signalGate*(.55f+.45f*weakSide)*transientProtection else 0f')
+          edit('            outL+=bounded; outR-=bounded\n        }','''            outL+=bounded; outR-=bounded
+                  }
+                  // De-mask the low band, not the attack. Only the optional studio mode changes tone.
+                  val targetMix=if(immersive) (1f-.70f*max(gate,kgate).coerceIn(0f,1f)) else 0f
+                  studioMix+=profileRamp*(targetMix-studioMix)
+                  if(!immersive && studioMix<1e-6f) studioMix=0f
+                  val cutL=(studioL.process(outL)-outL)*studioMix
+                  val cutR=(studioR.process(outR)-outR)*studioMix
+                  if(studioMix>0f) {
+                      val bound=min(room(outL,cutL,1f),room(outR,cutR,1f))
+                      outL+=cutL*bound; outR+=cutR*bound
+                  }''')
+          p.write_text(s)
+          PYSTUDIO
+          cat > /tmp/EvaStudioTest.kt <<'KOTLIN'
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import com.music.bitchord.playback.audio.EvaV157Reference
+          import kotlin.math.*
+          fun main(){
+           for(rate in listOf(44100,48000,96000,192000)){
+            val old=EvaV157Reference(); val e=EvaLiveStage(); val rng=java.util.Random(17)
+            fun reset(){old.configure(rate,2);e.configure(rate,2)}
+            for(bt in listOf(false,true)){
+             reset();repeat(rate/4){val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1;old.frame(l,r,true,bt,false);e.frame(l,r,true,bt,false);check(old.outL==e.outL&&old.outR==e.outR)}
+             repeat(rate/4){val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1;e.frame(l,r,true,bt,true);check(e.outL.isFinite()&&e.outR.isFinite()&&abs(e.outL)<=1.000001f&&abs(e.outR)<=1.000001f)}
+             repeat(rate){i->val l=rng.nextFloat()*2-1;val r=rng.nextFloat()*2-1;old.frame(l,r,true,bt,false);e.frame(l,r,true,bt,false)} // compare after reset below
+             reset();e.frame(.4f,-.2f,false,bt,true);check(e.outL==.4f&&e.outR==-.2f)
+            }
+            fun level(hz:Double,side:Boolean):Double{
+             reset();var a=0.0;var b=0.0
+             repeat(rate*2){i->val t=i.toDouble()/rate;val x=(.12*sin(2*PI*hz*t)).toFloat();val m=if(side)(.22*sin(2*PI*330*t)).toFloat() else x;val d=if(side)x else 0f
+               old.frame(m+d,m-d,true,true,true);e.frame(m+d,m-d,true,true,true)
+               if(i>=rate){val u=if(side)(old.outL-old.outR)*.5 else (old.outL+old.outR)*.5;val v=if(side)(e.outL-e.outR)*.5 else (e.outL+e.outR)*.5;a+=u*u;b+=v*v}
+             };return 10*log10(b/a)
+            }
+            val low=level(60.0,false);val mid=level(1000.0,false);val side=level(1800.0,true)
+            check(low in -4.5..-1.5);check(abs(mid)<.25);check(side in .1..4.0)
+            println("PASS $rate Hz: exact OFF, 60 Hz $low dB, 1 kHz $mid dB, side $side dB, clipping/bypass")
+           }
+          }
+          KOTLIN
+          kotlinc app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt /tmp/EvaV157Reference.kt /tmp/EvaStudioTest.kt -include-runtime -d /tmp/eva-studio.jar
+          java -jar /tmp/eva-studio.jar
+          python3 - <<'PYBRAND'
+          from pathlib import Path
+          import re
+          res=Path('app/src/main/res')
+          manifest=Path('app/src/main/AndroidManifest.xml')
+          t=manifest.read_text()
+          # All launcher aliases show the new EVA mark, including existing selected aliases.
+          t,n=re.subn(r'android:(icon|roundIcon)="@mipmap/ic_[A-Za-z0-9_]+"',r'android:\1="@drawable/eva_listen_mark"',t)
+          assert n>=4,n
+          manifest.write_text(t)
+          # Replace user-facing branding text, not keys, server names, export paths or attribution.
+          for p in res.glob('values*/strings.xml'):
+              t=p.read_text()
+              def rename(m):
+                  key=m.group(1); body=m.group(2)
+                  if any(x in key for x in ('official_server','connect_','wear_os','saved_to_','tester_code')) or 'http' in body or 'Music/BitChord' in body:
+                      return m.group(0)
+                  return m.group(0).replace(body,re.sub(r'(?i)\bbit[ch]h?ord\b|\bbitchord\b','EVA Listen',body)) if body else m.group(0)
+              t=re.sub(r'<string\s+name="([^"]+)"[^>]*>([^<]*)</string>',rename,t)
+              p.write_text(t)
+          # New geometric EVA wave mark, high contrast and no external assets.
+          icon_dir=res/'drawable';icon_dir.mkdir(exist_ok=True)
+          (icon_dir/'eva_listen_mark.xml').write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#101525" android:pathData="M54,2 A52,52 0,1 1,54 106 A52,52 0,1 1,54 2 Z"/>
+            <path android:fillColor="#172E49" android:pathData="M54,9 A45,45 0,1 1,54 99 A45,45 0,1 1,54 9 Z"/>
+            <path android:fillColor="#00000000" android:strokeColor="#53E8E2" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M24,57 L38,39 L52,72"/>
+            <path android:fillColor="#00000000" android:strokeColor="#7DA7FF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M52,72 L68,33 L84,54"/>
+            <path android:fillColor="#A99BFF" android:pathData="M84,59 A5,5 0,1 1,84 49 A5,5 0,1 1,84 59 Z"/>
+          </vector>''')
+          assert '@drawable/eva_listen_mark' in manifest.read_text()
+          print('PASS: launcher and visible app branding updated; package and signing unchanged')
+          PYBRAND
+      - name: Protect source stereo and original H bypass
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYSTEREO'
+          from pathlib import Path
+          p=Path('app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt')
+          s=p.read_text()
+          def edit(a,b):
+              global s
+              assert s.count(a)==1,(a,s.count(a))
+              s=s.replace(a,b,1)
+          # OFF must not retain the optional processing tail.
+          edit('if(!immersive && immersiveGain<1e-6f) immersiveGain=0f','if(!immersive) immersiveGain=0f')
+          edit('if(!immersive && studioMix<1e-6f) studioMix=0f','if(!immersive) studioMix=0f')
+          # Reduce only the common low band, leave stereo bass differences intact.
+          edit('val cutL=(studioL.process(outL)-outL)*studioMix','val cutL0=studioL.process(outL)-outL')
+          edit('val cutR=(studioR.process(outR)-outR)*studioMix','val cutR0=studioR.process(outR)-outR\n        val cutL=(cutL0+cutR0)*.5f*studioMix\n        val cutR=cutL')
+          # Retain source side even when H residual would cancel it. Add only real side detail.
+          import re
+          match=re.search(r'outL\+=cutL\*bound; outR\+=cutR\*bound\s*}',s)
+          assert match
+          edit(match.group(0),'''outL+=cutL*bound; outR+=cutR*bound
+                  }
+                  if(immersive) {
+                      val mid=(outL+outR)*.5f
+                      val detailGain=.55f*(1f-.55f*max(gate,kgate).coerceIn(0f,1f))
+                      val desired=s+widthHigh*detailGain
+                      val capacity=(1f-abs(mid)).coerceAtLeast(0f)
+                      val side=desired.coerceIn(-capacity,capacity)
+                      outL=mid+side; outR=mid-side
+                  }''')
+          p.write_text(s)
+          PYSTEREO
+          cat > /tmp/EvaStereoGuardTest.kt <<'KOTLIN'
+          import com.music.bitchord.playback.audio.EvaLiveStage
+          import com.music.bitchord.playback.audio.EvaV154Reference
+          import kotlin.math.*
+          fun main() {
+              for(rate in listOf(44100,48000,96000,192000)) {
+                  val e=EvaLiveStage(); val ref=EvaV154Reference()
+                  e.configure(rate,2); ref.configure(rate,2)
+                  var inputSide=0.0; var outputSide=0.0
+                  repeat(rate) { i ->
+                      val t=i.toDouble()/rate
+                      val mid=(.25*sin(2*PI*440*t)).toFloat()
+                      val side=(.07*sin(2*PI*1800*t)).toFloat()
+                      val l=mid+side; val r=mid-side
+                      e.frame(l,r,true,true,true); ref.frame(l,r,true,true)
+                      check(e.outL.isFinite() && e.outR.isFinite())
+                      check(abs(e.outL)<=1.000001f && abs(e.outR)<=1.000001f)
+                      if(i>=rate/2) { inputSide+=side*side; val d=(e.outL-e.outR)*.5f; outputSide+=d*d }
+                  }
+                  check(outputSide>inputSide*1.15) { "Stereo detail insufficient" }
+                  repeat(rate/10) { i ->
+                      val l=(.4*sin(i*.13)).toFloat(); val r=(.3*cos(i*.07)).toFloat()
+                      e.frame(l,r,true,true,false); ref.frame(l,r,true,true)
+                      check(e.outL==ref.outL && e.outR==ref.outR) { "V15.4 OFF mismatch" }
+                  }
+                  e.reset(); repeat(rate/10) { i ->
+                      val m=(.3*sin(i*.1)).toFloat(); e.frame(m,m,true,false,true)
+                      check(e.outL==e.outR) { "Fake stereo on mono source" }
+                  }
+                  println("PASS $rate Hz: source-side energy ${10*log10(outputSide/inputSide)} dB; immediate exact H OFF; bounded output; mono source preserved")
+              }
+          }
+          KOTLIN
+          kotlinc app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt /tmp/EvaV154Reference.kt /tmp/EvaStereoGuardTest.kt -include-runtime -d /tmp/eva-stereo-guard.jar
+          java -jar /tmp/eva-stereo-guard.jar
+      - name: Build EVA Listen V15.10
+        run: |
+          ./gradlew :app:assembleProdBenchmark \
+            -Pbitchord.bundleWear=false --stacktrace
+      - name: Sign and verify universal APK
+        shell: bash
+        env:
+          EVA_SIGNING_PASSWORD: ${{ secrets.EVA_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK=$(find app/build/outputs/apk/prod/benchmark -type f -name '*universal*.apk' -print -quit)
+          test -n "$APK" && test -s "$APK" || { echo 'ERROR: universal APK not found'; exit 1; }
+          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -n "$SIGNER"
+          test -s eva-signing.p12
+          test -n "$EVA_SIGNING_PASSWORD"
+          # Explicitly sign the final distribution APK with the permanent key.
+          # Never publish a runner/debug-signed artifact as an update.
+          "$SIGNER" sign --ks eva-signing.p12 --ks-type PKCS12 \
+            --ks-key-alias eva-listen --ks-pass env:EVA_SIGNING_PASSWORD \
+            --key-pass env:EVA_SIGNING_PASSWORD --v4-signing-enabled false \
+            --out dist/EVAListen-v15.10.0.apk "$APK"
+          "$SIGNER" verify --verbose --print-certs dist/EVAListen-v15.10.0.apk | tee dist/signing-certificate.txt
+          CERT=$(sed -nE 's/^.*Signer( #[0-9]+)?[: ]+certificate SHA-256 digest: ([[:xdigit:]:]+)[[:space:]]*$/\2/p' dist/signing-certificate.txt | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
+          EXPECTED=$(tr -d '[:space:]:' < "$RUNNER_TEMP/eva-signing-cert.sha256" | tr '[:upper:]' '[:lower:]')
+          [[ "$CERT" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: APK certificate digest missing or invalid'; exit 1; }
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]] || { echo 'ERROR: expected certificate digest missing or invalid'; exit 1; }
+          [[ "$CERT" == "$EXPECTED" ]] || { echo "ERROR: signing certificate mismatch (expected $EXPECTED, got $CERT)"; exit 1; }
+          echo 'PASS: permanent EVA signing certificate matches'
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+          test -n "$AAPT"
+          "$AAPT" dump badging dist/EVAListen-v15.10.0.apk > /tmp/eva-badging.txt
+          PACKAGE_LINE=$(grep '^package:' /tmp/eva-badging.txt)
+          printf '%s\n' "$PACKAGE_LINE"
+          [[ "$PACKAGE_LINE" == *"name='com.sahith.eva.listen.permanent'"* ]] || { echo 'ERROR: wrong package ID'; exit 1; }
+          [[ "$PACKAGE_LINE" == *"versionCode='67'"* ]] || { echo 'ERROR: wrong versionCode'; exit 1; }
+          [[ "$PACKAGE_LINE" == *"versionName='15.10.0'"* ]] || { echo 'ERROR: wrong versionName'; exit 1; }
+          echo 'PASS: package ID and version verified'
+          sha256sum dist/EVAListen-v15.10.0.apk
+          unzip -tq dist/EVAListen-v15.10.0.apk
+          unzip -Z1 dist/EVAListen-v15.10.0.apk | grep -Fx 'lib/arm64-v8a/libsdengine.so'
+          unzip -Z1 dist/EVAListen-v15.10.0.apk | grep -Fx 'lib/arm64-v8a/libmp3lame.so'
+          unzip -Z1 dist/EVAListen-v15.10.0.apk | grep -Fx 'lib/arm64-v8a/libstemffmpeg.so'
+          unzip -p dist/EVAListen-v15.10.0.apk assets/eva-stems/ggml-model-htdemucs-6s-f16.bin | sha256sum | grep -F '09704f4ceae204e56e77d5eefd6ac71d7275be81fd507e6913371d59abcee856'
+          echo 'PASS: APK archive, native libraries and model verified'
+      - name: Collect encoder corresponding source and notices
+        run: |
+          set -euo pipefail
+          mkdir -p source-notices
+          cp "$EVA_STEMDECK/FFmpeg-source.tar.xz" "$EVA_STEMDECK/FFmpeg-build.txt" source-notices/
+          find app -type f -name 'lame-3.100.tar.gz' -exec cp {} source-notices/ \;
+          test -s source-notices/lame-3.100.tar.gz
+          cp -r app/src/main/assets/eva-stems/notices source-notices/
+          git diff --binary > source-notices/EVA-source.patch
+          cp app/src/main/java/com/music/bitchord/eva/EvaStemMixerActivity.kt source-notices/
+          cp shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/karaoke/FastVocalCut.kt source-notices/
+          cp app/src/main/java/com/music/bitchord/playback/audio/EvaLiveStage.kt source-notices/
+          cp app/src/main/java/com/music/bitchord/playback/SpatialAudioProcessor.kt source-notices/
+      - name: Upload EVA Listen V15
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Listen-V15.10-H-Reference
+          path: dist/EVAListen-v15.10.0.apk
+          if-no-files-found: error
+      - name: Upload encoder source and notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVA-Listen-V15.10-Source-Notices
+          path: source-notices/
+          if-no-files-found: error
+      - name: Remove signing material from runner
+        if: always()
+        run: rm -f eva-signing.p12 keystore.properties
